@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Shared library for 3x-ui cascade Docker tests (skill v2.0.1).
+"""Shared library for 3x-ui cascade Docker tests (skill v2.2.0).
 
 Provides:
   - Panel: authenticated 3x-ui API client with modern/legacy capability
@@ -10,32 +10,42 @@ Provides:
   - Docker helpers: up/cleanup/wait, port-blocker listeners.
   - Result/check helpers shared by all test scripts.
 
-API facts verified on 3x-ui v3.7.0 (see references/api-compatibility.md):
+API facts verified on 3x-ui v3.13.5 sources (see references/api-compatibility.md):
   - modern Xray API under /panel/api/xray/*, legacy /panel/xray/*
   - CURRENT template: POST <xray_base>/  -> {"obj": "<json string>"}
     -> {"xraySetting": <template>};  getDefaultJsonConfig returns the DEFAULT.
-  - update: POST form field `xraySetting`; panel applies via Xray core API
-    live (no restart needed).
+  - update: POST form field `xraySetting`.
   - inbounds: typed payloads accepted; tgId must be int; delete via
     POST /panel/api/inbounds/del/{id}.
+  - clients: /panel/api/clients/* (add, update/:email, del/:email,
+    :email/attach). The old /panel/api/inbounds/addClient routes are gone.
+  - Xray-core >= 26.12.22 uses FLAT VLESS outbound settings (address, port,
+    id, encryption, flow) and rejects settings.vnext; unencrypted VLESS/Trojan
+    outbounds to public addresses are rejected unless VLESS Encryption is set.
 """
 
 import copy
 import json
-import subprocess
-import time
+import os
 import random
+import re
+import secrets
 import string
+import subprocess
+import tempfile
+import time
+import urllib.parse
+import uuid as uuidlib
 
 import requests
 import urllib3
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-THREEXUI_VERSION_DEFAULT = "v3.7.0"
+THREEXUI_VERSION_DEFAULT = "v3.13.5"
 IMAGE = "ghcr.io/mhsanaei/3x-ui"
 PANEL_USER = "admin"   # Docker-test-only credentials (fresh container)
-PANEL_PASS = "admin"
+PANEL_PASS = secrets.token_urlsafe(24)  # unique per isolated test run
 
 NETWORK = "cascade-net"
 FOREIGN_NAME = "foreign-cascade"
@@ -49,6 +59,16 @@ FOREIGN_TAG = "from-ru"
 SERVICE_CLIENT_EMAIL = "ru-to-foreign-client"
 RU_TAG = "hiddify-entry"
 RU_OUTBOUND_TAG = "to-foreign"
+RU_CLIENT_EMAIL = "windows-hiddify-client"
+
+CLIENT_NAME = "cascade-client"
+CLIENT_HTTP_PORT = 10800
+REALITY_DEST = "1.1.1.1:443"           # IP literal: no DNS dependency
+REALITY_SNI = "cloudflare-dns.com"     # cert served by 1.1.1.1 (verified TLS1.3)
+REALITY_SID = "abcdef1234567890"       # hex shortId
+REALITY_FLOW = "xtls-rprx-vision"
+XRAY_BIN_CANDIDATES = ["/app/bin/xray-linux-amd64", "/app/bin/xray",
+                       "/usr/local/x-ui/bin/xray-linux-amd64"]
 
 FOREIGN_URL = f"http://127.0.0.1:{FOREIGN_PANEL_HOST_PORT}"
 RU_URL = f"http://127.0.0.1:{RU_PANEL_HOST_PORT}"
@@ -114,6 +134,23 @@ def rand_subid():
 
 def canonical(tpl):
     return json.dumps(tpl, sort_keys=True, separators=(",", ":"))
+
+
+def resp_msg(resp):
+    """Only the short panel message — never a full response body."""
+    if isinstance(resp, dict):
+        msg = str(resp.get("msg", "")).splitlines()[0]
+        return msg[:200]
+    return str(resp)[:200]
+
+
+def redact(text, secrets=()):
+    """Strip secrets and privateKey values from diagnostic text."""
+    text = re.sub(r'("privateKey"\s*:\s*)"[^"]*"', r'\1"[REDACTED]"', str(text))
+    for s in secrets:
+        if s:
+            text = text.replace(str(s), "[REDACTED]")
+    return text
 
 
 # ---------------------------------------------------------------------------
@@ -202,6 +239,19 @@ def assert_changes_planned(before, after, plan):
     ignored); everything else is compared positionally.
     """
     changed = semantic_template_diff(before, after)
+    # 3x-ui may place its API rule first when persisting the template.
+    # Compare the rule membership separately; all other paths stay strict.
+    def normalize(tpl):
+        result = copy.deepcopy(tpl)
+        rules = result.get("routing", {}).get("rules")
+        if isinstance(rules, list):
+            result["routing"]["rules"] = _normalize_rule_list(rules)
+        return result
+    # A successful write must reach the intended state, not merely avoid
+    # touching unrelated keys. Otherwise a no-op could incorrectly PASS.
+    missing = semantic_template_diff(normalize(after), normalize(plan))
+    if missing:
+        return False, missing, f"planned state not reached: {missing}"
 
     def value_matches(path):
         a, b, p = _get_path(before, path), _get_path(after, path), _get_path(plan, path)
@@ -228,6 +278,7 @@ class Panel:
         self.csrf = None
         self.api_mode = None  # "modern" | "legacy"
         self.xray_base = None
+        self.client_api = None  # "clients" (v3.13.5+) | "legacy"
         self.tls = False
 
     # -- auth --
@@ -246,7 +297,11 @@ class Panel:
                 break
         data = r.json()
         if not data.get("success"):
-            raise RuntimeError(f"{self.name}: login failed: {data}")
+            raise RuntimeError(f"{self.name}: login failed: {resp_msg(data)}")
+        # v3.13.5 rotates the CSRF token on login: refresh it from the server.
+        r = self.s.get(f"{self.base}/csrf-token", timeout=10)
+        if r.status_code == 200 and r.json().get("obj"):
+            self.csrf = r.json()["obj"]
 
     def try_login(self, username, password):
         """Attempt login, return (ok, msg) without raising."""
@@ -286,10 +341,28 @@ class Panel:
                     self.api_mode = mode
                     self.xray_base = path.rsplit("/", 1)[0]
                     print(f"  {self.name}: API mode = {mode}")
+                    self.discover_client_api()
                     return mode
             else:
                 print(f"  {self.name}: probe {path} -> HTTP {r.status_code}")
         raise RuntimeError(f"{self.name}: no working Xray API endpoint found")
+
+    def discover_client_api(self):
+        """Probe /panel/api/clients/list (v3.13.5 client API). Falls back to
+        "legacy" (client routes under /panel/api/inbounds/* on older panels)."""
+        r = self.s.get(f"{self.base}/panel/api/clients/list",
+                       headers=self.auth_headers(), timeout=10)
+        if r.status_code == 200:
+            try:
+                if r.json().get("success"):
+                    self.client_api = "clients"
+                    print(f"  {self.name}: client API = /panel/api/clients/*")
+                    return self.client_api
+            except ValueError:
+                pass
+        self.client_api = "legacy"
+        print(f"  {self.name}: client API = legacy (no /panel/api/clients/list, HTTP {r.status_code})")
+        return self.client_api
 
     # -- Xray template --
 
@@ -304,7 +377,7 @@ class Panel:
         r.raise_for_status()
         body = r.json()
         if not body.get("success"):
-            raise RuntimeError(f"{self.name}: getXraySetting failed: {body}")
+            raise RuntimeError(f"{self.name}: getXraySetting failed: {resp_msg(body)}")
         data = json.loads(body["obj"]) if isinstance(body["obj"], str) else body["obj"]
         tpl = data.get("xraySetting", data)
         if isinstance(tpl, str):
@@ -321,7 +394,7 @@ class Panel:
         try:
             return r.json()
         except ValueError:
-            return {"success": False, "msg": f"HTTP {r.status_code}: {r.text[:200]}"}
+            return {"success": False, "msg": f"HTTP {r.status_code}"}
 
     def backup_template(self):
         """Semantic snapshot (dict) of the current saved template."""
@@ -331,16 +404,16 @@ class Panel:
         """Restore template from snapshot. Returns True only if the re-read
         current template is byte-identical (canonical JSON) to the snapshot."""
         resp = self.update_template(snapshot)
-        if not resp.get("success"):
-            print(f"  {self.name}: restore update returned: {resp}")
-            return False
         time.sleep(2)
         try:
             current = self.get_saved_template()
-            return canonical(current) == canonical(snapshot)
+            exact = canonical(current) == canonical(snapshot)
         except Exception as e:
-            print(f"  {self.name}: restore verification failed: {e}")
-            return False
+            print(f"  {self.name}: restore verification failed: {type(e).__name__}")
+            exact = False
+        if not resp.get("success"):
+            print(f"  {self.name}: restore update returned: {resp_msg(resp)}")
+        return bool(resp.get("success")) and exact
 
     def planned_update(self, plan, mutate, label=""):
         """Planned template change with UNPLANNED CONFIG DRIFT detection.
@@ -357,18 +430,41 @@ class Panel:
             print(f"  {self.name}: '{label}' already applied — reuse")
             return None, None
         payload = mutate(copy.deepcopy(before))
-        resp = self.update_template(payload)
-        if not resp.get("success"):
-            raise RuntimeError(f"{self.name}: template update failed: {resp}")
+
+        def rollback():
+            try:
+                return bool(self.restore_template(before))
+            except Exception:
+                return False
+
+        try:
+            resp = self.update_template(payload)
+        except Exception as e:
+            restored = rollback()
+            raise RuntimeError(
+                f"{self.name}: template update error for '{label}': "
+                f"{type(e).__name__} (rollback {'verified' if restored else 'FAILED'})")
         time.sleep(2)
-        after = self.get_saved_template()
+        # success:false does NOT prove the template was not saved: the panel
+        # saves first and only then reconciles/restarts Xray. Re-read, restore.
+        try:
+            after = self.get_saved_template()
+        except Exception:
+            restored = rollback()
+            raise RuntimeError(
+                f"{self.name}: template re-read failed after '{label}' "
+                f"(rollback {'verified' if restored else 'FAILED'})")
+        if not resp.get("success"):
+            restored = rollback()
+            raise RuntimeError(
+                f"{self.name}: template update failed for '{label}': "
+                f"{resp_msg(resp)} (rollback {'verified' if restored else 'FAILED'})")
         ok, unplanned, detail = assert_changes_planned(before, after, plan)
         if not ok:
-            # UNPLANNED CONFIG DRIFT: roll back to the pre-update snapshot
-            self.restore_template(before)
+            restored = rollback()
             raise RuntimeError(
                 f"{self.name}: UNPLANNED CONFIG DRIFT after '{label}': {detail} "
-                f"(rolled back to pre-update snapshot)")
+                f"(rollback {'verified' if restored else 'FAILED'})")
         print(f"  {self.name}: planned update '{label}' applied "
               f"({detail}, no drift)")
         return before, after
@@ -381,7 +477,7 @@ class Panel:
         r.raise_for_status()
         body = r.json()
         if not body.get("success"):
-            raise RuntimeError(f"{self.name}: inbounds/list failed: {body}")
+            raise RuntimeError(f"{self.name}: inbounds/list failed: {resp_msg(body)}")
         return body["obj"]
 
     def add_inbound(self, payload):
@@ -390,7 +486,7 @@ class Panel:
         try:
             return r.json()
         except ValueError:
-            return {"success": False, "msg": f"HTTP {r.status_code}: {r.text[:200]}"}
+            return {"success": False, "msg": f"HTTP {r.status_code}"}
 
     def get_inbound(self, inbound_id):
         r = self.s.get(f"{self.base}/panel/api/inbounds/get/{inbound_id}",
@@ -404,7 +500,7 @@ class Panel:
         try:
             return r.json()
         except ValueError:
-            return {"success": False, "msg": f"HTTP {r.status_code}: {r.text[:200]}"}
+            return {"success": False, "msg": f"HTTP {r.status_code}"}
 
     def inbound_state(self):
         """Semantic snapshot of all inbounds (for pre/post comparisons)."""
@@ -432,6 +528,80 @@ class Panel:
         resp = self.del_inbound(inb["id"])
         return bool(resp.get("success")), resp.get("msg", "")[:80]
 
+    # -- clients (v3.13.5: /panel/api/clients/*; legacy panels differ) --
+
+    def _require_clients_api(self):
+        if self.client_api != "clients":
+            raise RuntimeError(
+                f"{self.name}: /panel/api/clients not available "
+                f"(client_api={self.client_api}); probe prior to client calls")
+
+    def list_clients(self):
+        self._require_clients_api()
+        r = self.s.get(f"{self.base}/panel/api/clients/list",
+                       headers=self.auth_headers(), timeout=10)
+        r.raise_for_status()
+        body = r.json()
+        if not body.get("success"):
+            raise RuntimeError(f"{self.name}: clients/list failed: {resp_msg(body)}")
+        return body.get("obj") or []
+
+    @staticmethod
+    def _email_path(email):
+        return urllib.parse.quote(email, safe="")
+
+    def add_client(self, inbound_id, client):
+        """POST /panel/api/clients/add {"client": {...}, "inboundIds": [id]}."""
+        self._require_clients_api()
+        r = self.s.post(f"{self.base}/panel/api/clients/add",
+                        json={"client": client, "inboundIds": [inbound_id]},
+                        headers=self.auth_headers(), timeout=10)
+        try:
+            return r.json()
+        except ValueError:
+            return {"success": False, "msg": f"HTTP {r.status_code}"}
+
+    def update_client(self, email, client):
+        """POST /panel/api/clients/update/:email (raw JSON client body)."""
+        self._require_clients_api()
+        r = self.s.post(
+            f"{self.base}/panel/api/clients/update/{self._email_path(email)}",
+            json=client, headers=self.auth_headers(), timeout=10)
+        try:
+            return r.json()
+        except ValueError:
+            return {"success": False, "msg": f"HTTP {r.status_code}"}
+
+    def delete_client(self, email):
+        """POST /panel/api/clients/del/:email."""
+        self._require_clients_api()
+        r = self.s.post(
+            f"{self.base}/panel/api/clients/del/{self._email_path(email)}",
+            headers=self.auth_headers(), timeout=10)
+        try:
+            return r.json()
+        except ValueError:
+            return {"success": False, "msg": f"HTTP {r.status_code}"}
+
+    def find_client(self, email):
+        for c in self.list_clients():
+            if c.get("email") == email:
+                return c
+        return None
+
+    def client_links(self, email):
+        """Panel-generated share links for a client (v3.13.5 clients API)."""
+        self._require_clients_api()
+        r = self.s.get(
+            f"{self.base}/panel/api/clients/links/{self._email_path(email)}",
+            headers=self.auth_headers(), timeout=10)
+        r.raise_for_status()
+        body = r.json()
+        if not body.get("success"):
+            raise RuntimeError(f"{self.name}: clients/links failed: {resp_msg(body)}")
+        obj = body.get("obj") or []
+        return obj if isinstance(obj, list) else [obj]
+
 
 # ---------------------------------------------------------------------------
 # Traffic helpers
@@ -452,17 +622,25 @@ def host_dns_is_fakeip():
         return False, "unresolved"
 
 
-def traffic_through_cascade(port=RU_INBOUND_PORT, target=TEST_TARGET,
+def traffic_through_cascade(port=CLIENT_HTTP_PORT, target=TEST_TARGET,
                             timeout=TEST_TIMEOUT):
-    try:
-        r = requests.get(
-            target,
-            proxies={"http": f"http://127.0.0.1:{port}"},
-            timeout=timeout,
-        )
-        return r.status_code < 500, f"HTTP {r.status_code}, {len(r.content)} bytes"
-    except requests.RequestException as e:
-        return False, str(e)[:120]
+    last = "no attempt"
+    # A panel save may restart Xray; retry briefly until the client port settles.
+    for attempt in range(4):
+        try:
+            r = requests.get(
+                target,
+                proxies={"http": f"http://127.0.0.1:{port}"},
+                timeout=timeout,
+            )
+            if r.status_code < 500:
+                return True, f"HTTP {r.status_code}, {len(r.content)} bytes"
+            last = f"HTTP {r.status_code}"
+        except requests.RequestException as e:
+            last = str(e)[:120]
+        if attempt < 3:
+            time.sleep(3)
+    return False, last
 
 
 def foreign_traffic_nonzero(foreign):
@@ -476,7 +654,7 @@ def foreign_traffic_nonzero(foreign):
         # keep generating traffic so the stats collector sees the connection
         try:
             requests.get(TEST_TARGET,
-                         proxies={"http": f"http://127.0.0.1:{RU_INBOUND_PORT}"},
+                         proxies={"http": f"http://127.0.0.1:{CLIENT_HTTP_PORT}"},
                          timeout=15)
         except requests.RequestException:
             pass
@@ -508,26 +686,59 @@ def shutil_which(name):
     return shutil.which(name)
 
 
-def docker_cleanup(names=(RU_NAME, FOREIGN_NAME), network=NETWORK):
-    for name in names:
-        sh(["docker", "rm", "-f", name])
-    sh(["docker", "network", "rm", network])
+def docker_cleanup(names=None, network=None):
+    """Remove ONLY resources created by this process, by their Docker IDs.
+    names/network arguments are accepted for compatibility and ignored."""
+    for cid in list(_created_containers):
+        sh(["docker", "rm", "-f", cid])
+        _created_containers.discard(cid)
+    for nid in list(_created_networks):
+        sh(["docker", "network", "rm", nid])
+        _created_networks.discard(nid)
+
+
+_created_containers = set()   # container IDs returned by docker run -d
+_created_networks = set()     # network IDs returned by docker network create
+
+
+def docker_run_owned(args, name):
+    r = sh(["docker", "run", "-d", "--name", name, *args], check_rc=True)
+    ids = [line.strip() for line in r.stdout.splitlines() if line.strip()]
+    if not ids:
+        raise RuntimeError(f"docker run returned no container ID for {name}")
+    _created_containers.add(ids[-1])
+
+
+def provision_test_login(name):
+    """Set ephemeral credentials without printing them or relying on image defaults."""
+    result = subprocess.run(["docker", "exec", name, "/app/x-ui", "setting",
+                             "-username", PANEL_USER, "-password", PANEL_PASS],
+                            capture_output=True, text=True)
+    if result.returncode:
+        raise RuntimeError(f"Cannot provision isolated test login in {name} (output redacted)")
+    sh(["docker", "restart", name], check_rc=True)
 
 
 def docker_up(version=None, extra_ports=None):
-    version = version or THREEXUI_VERSION_DEFAULT
+    version = version or os.getenv("THREEXUI_VERSION", THREEXUI_VERSION_DEFAULT)
     img = f"{IMAGE}:{version}"
-    sh(["docker", "network", "create", NETWORK], check_rc=False)
+    r = sh(["docker", "network", "create", NETWORK], check_rc=True)
+    nids = [line.strip() for line in r.stdout.splitlines() if line.strip()]
+    if not nids:
+        raise RuntimeError("docker network create returned no network ID")
+    _created_networks.add(nids[-1])
     print(f"  pulling {img} ...")
     sh(["docker", "pull", img], check_rc=True)
-    sh(["docker", "run", "-d", "--name", FOREIGN_NAME, "--network", NETWORK,
+    docker_run_owned(["--network", NETWORK,
         "--hostname", FOREIGN_NAME,
-        "-p", f"{FOREIGN_PANEL_HOST_PORT}:2053",
-        "-p", f"{FOREIGN_INBOUND_PORT}:{FOREIGN_INBOUND_PORT}", img], check_rc=True)
-    sh(["docker", "run", "-d", "--name", RU_NAME, "--network", NETWORK,
+        "-p", f"127.0.0.1:{FOREIGN_PANEL_HOST_PORT}:2053",
+        "-p", f"127.0.0.1:{FOREIGN_INBOUND_PORT}:{FOREIGN_INBOUND_PORT}", img], FOREIGN_NAME)
+    docker_run_owned(["--network", NETWORK,
         "--hostname", RU_NAME,
-        "-p", f"{RU_PANEL_HOST_PORT}:2053",
-        "-p", f"{RU_INBOUND_PORT}:{RU_INBOUND_PORT}", img], check_rc=True)
+        "-p", f"127.0.0.1:{RU_PANEL_HOST_PORT}:2053",
+        "-p", f"127.0.0.1:{RU_INBOUND_PORT}:{RU_INBOUND_PORT}", img], RU_NAME)
+    provision_test_login(FOREIGN_NAME)
+    provision_test_login(RU_NAME)
 
 
 def wait_panel(base_url, name, timeout=180):
@@ -564,146 +775,94 @@ def connect_panels():
 
 
 # ---------------------------------------------------------------------------
-# Cascade configuration primitives (idempotent; shared by all tests)
+# Xray / Reality helpers for Docker containers
 # ---------------------------------------------------------------------------
 
-def ensure_foreign_inbound(foreign, service_uuid, port=FOREIGN_INBOUND_PORT,
-                           stream_settings=None, client_flow=""):
-    existing = foreign.find_inbound(FOREIGN_TAG)
-    if existing:
-        settings = as_dict(existing["settings"])
-        emails = [c.get("email") for c in settings.get("clients", [])]
-        if SERVICE_CLIENT_EMAIL in emails:
-            print(f"  foreign: inbound '{FOREIGN_TAG}' + client exist — reuse")
-            return False
-        raise RuntimeError(
-            f"conflict: inbound '{FOREIGN_TAG}' exists without service client — "
-            "STOP, do not overwrite automatically")
-    stream = stream_settings or {
-        "network": "tcp", "security": "none", "externalProxy": [],
+def xray_binary(container):
+    for cand in XRAY_BIN_CANDIDATES:
+        if sh(["docker", "exec", container, "ls", cand]).returncode == 0:
+            return cand
+    r = sh(["docker", "exec", container, "sh", "-c",
+            "find /app /usr/local -maxdepth 4 -name 'xray*' -type f 2>/dev/null | head -1"])
+    if r.returncode == 0 and r.stdout.strip():
+        return r.stdout.strip().splitlines()[0]
+    raise RuntimeError(f"xray binary not found in {container}")
+
+
+def x25519_keypair(container):
+    binary = xray_binary(container)
+    r = sh(["docker", "exec", container, binary, "x25519"], check_rc=True)
+    out = r.stdout
+    priv = re.search(r"PrivateKey:\s*(\S+)", out)
+    pub = re.search(r"Password \(PublicKey\):\s*(\S+)", out)
+    if not priv or not pub:
+        raise RuntimeError("cannot parse x25519 output (redacted; may contain private key)")
+    return priv.group(1), pub.group(1)
+
+
+def reality_stream_server(private_key, public_key):
+    """Server streamSettings. Nested realitySettings.settings carries the
+    client-side values so 3x-ui can build a share link with pbk/fp/sid."""
+    return {
+        "network": "tcp", "security": "reality", "externalProxy": [],
+        "realitySettings": {
+            "show": False, "dest": REALITY_DEST, "xver": 0,
+            "serverNames": [REALITY_SNI], "privateKey": private_key,
+            "minClient": "", "maxClient": "", "maxTimediff": 0,
+            "shortIds": [REALITY_SID], "spiderX": "/",
+            "settings": {"publicKey": public_key, "fingerprint": "chrome",
+                         "spiderX": "/"},
+        },
         "tcpSettings": {"acceptProxyProtocol": False, "header": {"type": "none"}},
     }
-    payload = {
-        "up": 0, "down": 0, "total": 0, "remark": FOREIGN_TAG,
-        "enable": True, "expiryTime": 0, "listen": "", "port": port,
-        "protocol": "vless", "tag": FOREIGN_TAG,
-        "settings": {
-            "clients": [{
-                "id": service_uuid, "flow": client_flow,
-                "email": SERVICE_CLIENT_EMAIL,
-                "limitIp": 0, "totalGB": 0, "expiryTime": 0, "enable": True,
-                "tgId": 0, "subId": rand_subid(), "reset": 0,
-            }],
-            "decryption": "none", "fallbacks": [],
+
+
+def reality_stream_client(public_key):
+    return {
+        "network": "tcp", "security": "reality",
+        "realitySettings": {
+            "show": False, "fingerprint": "chrome", "serverName": REALITY_SNI,
+            "publicKey": public_key, "shortId": REALITY_SID, "spiderX": "/",
         },
-        "streamSettings": stream,
-        "sniffing": {"enabled": False, "destOverride": [], "metadataOnly": False},
-        "allocate": {"strategy": "always", "refresh": 5, "concurrency": 3},
     }
-    resp = foreign.add_inbound(payload)
-    if not resp.get("success"):
-        raise RuntimeError(f"foreign: add inbound failed: {resp}")
-    print(f"  foreign: created inbound '{FOREIGN_TAG}' "
-          f"(id={resp.get('obj', {}).get('id')})")
-    return True
 
 
-def ensure_foreign_egress(foreign):
-    """Explicit DNS + freedom domainStrategy=UseIPv4 — deterministic egress
-    even in fake-ip DNS environments (idempotent)."""
-    tpl = foreign.get_saved_template()
-    changed = False
-    if not tpl.get("dns") or not tpl["dns"].get("servers"):
-        tpl["dns"] = {"servers": ["8.8.8.8", "1.1.1.1"], "queryStrategy": "UseIPv4"}
-        changed = True
-    for o in tpl.get("outbounds", []):
-        if o.get("protocol") == "freedom":
-            if as_dict(o.get("settings")).get("domainStrategy") != "UseIPv4":
-                o["settings"] = dict(as_dict(o.get("settings")),
-                                     domainStrategy="UseIPv4")
-                changed = True
-    if changed:
-        resp = foreign.update_template(tpl)
-        if not resp.get("success"):
-            raise RuntimeError(f"foreign: egress template update failed: {resp}")
-        print("  foreign: egress DNS/domainStrategy configured (live apply)")
-        time.sleep(3)
-        return True
-    print("  foreign: egress already configured — reuse")
-    return False
+def docker_up_client(version=None):
+    version = version or os.getenv("THREEXUI_VERSION", THREEXUI_VERSION_DEFAULT)
+    img = f"{IMAGE}:{version}"
+    docker_run_owned(["--network", NETWORK,
+        "--hostname", CLIENT_NAME,
+        "-p", f"127.0.0.1:{CLIENT_HTTP_PORT}:{CLIENT_HTTP_PORT}",
+        "--entrypoint", "/bin/sh", img, "-c", "sleep 3600"], CLIENT_NAME)
 
 
-def ensure_ru_inbound(ru, port=RU_INBOUND_PORT, stream_settings=None,
-                      client_flow=""):
-    existing = ru.find_inbound(RU_TAG)
-    if existing:
-        print(f"  RU: inbound '{RU_TAG}' exists — reuse")
-        return False
-    stream = stream_settings or {
-        "network": "tcp", "security": "none", "externalProxy": [],
-    }
-    payload = {
-        "up": 0, "down": 0, "total": 0, "remark": RU_TAG,
-        "enable": True, "expiryTime": 0, "listen": "", "port": port,
-        # http inbound = plain HTTP proxy (testable with requests);
-        # the VLESS/Reality handshake is validated on the RU->foreign leg
-        # and by tests/reality_test.py for the client leg.
-        "protocol": "http", "tag": RU_TAG,
-        "settings": {"allowTransparent": False, "userLevel": 0},
-        "streamSettings": stream,
-        "sniffing": {"enabled": False, "destOverride": [], "metadataOnly": False},
-        "allocate": {"strategy": "always", "refresh": 5, "concurrency": 3},
-    }
-    if client_flow:
-        # only meaningful for VLESS inbounds; http inbound ignores flow
-        payload["settings"]["userLevel"] = 0
-    resp = ru.add_inbound(payload)
-    if not resp.get("success"):
-        raise RuntimeError(f"RU: add inbound failed: {resp}")
-    print(f"  RU: created inbound '{RU_TAG}' (id={resp.get('obj', {}).get('id')})")
-    return True
+def xray_process_running(container):
+    """True if the container's live process table has an Xray core process."""
+    r = sh(["docker", "top", container, "-eo", "comm,args"])
+    if r.returncode != 0:
+        r = sh(["docker", "top", container])
+    return any("xray" in ln.lower() and "grep" not in ln.lower()
+               for ln in (r.stdout or "").splitlines())
 
 
-def ensure_ru_outbound_and_routing(ru, service_uuid,
-                                   foreign_address=FOREIGN_NAME,
-                                   port=FOREIGN_INBOUND_PORT,
-                                   stream_settings=None, client_flow=""):
-    """Planned template change: add to-foreign outbound + routing rule, with
-    UNPLANNED CONFIG DRIFT detection. Returns True only when something changed."""
-    stream = stream_settings or {"network": "tcp", "security": "none"}
-
-    def mutate(config):
-        outbounds = config.setdefault("outbounds", [])
-        if not any(o.get("tag") == RU_OUTBOUND_TAG for o in outbounds):
-            outbounds.append({
-                "tag": RU_OUTBOUND_TAG, "protocol": "vless",
-                "settings": {"vnext": [{
-                    "address": foreign_address, "port": port,
-                    "users": [{"id": service_uuid, "encryption": "none",
-                               "flow": client_flow}],
-                }]},
-                "streamSettings": stream,
-            })
-        rules = config.setdefault("routing", {}).setdefault("rules", [])
-        if not any(RU_TAG in (r.get("inboundTag") or [])
-                   and r.get("outboundTag") == RU_OUTBOUND_TAG for r in rules):
-            # prepend so no earlier catch-all rule shadows the cascade route
-            rules.insert(0, {"type": "field", "inboundTag": [RU_TAG],
-                             "outboundTag": RU_OUTBOUND_TAG})
-        return config
-
-    plan = mutate(copy.deepcopy(ru.get_saved_template()))
-    before, after = ru.planned_update(plan, mutate, label="cascade outbound+routing")
-    return after is not None
+def restart_xray_client(config):
+    """Stop the probe client core (if any) and start it with a new config."""
+    sh(["docker", "exec", CLIENT_NAME, "sh", "-c",
+        "pkill -f xray-linux-amd64 2>/dev/null || pkill -x xray 2>/dev/null || true"])
+    time.sleep(1)
+    start_xray_client(config)
 
 
-def count_outbound_tag(config, tag):
-    return sum(1 for o in config.get("outbounds", []) if o.get("tag") == tag)
-
-
-def count_routing_rule(config):
-    return sum(
-        1 for r in config.get("routing", {}).get("rules", [])
-        if RU_TAG in (r.get("inboundTag") or [])
-        and r.get("outboundTag") == RU_OUTBOUND_TAG
-    )
+def start_xray_client(config):
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False,
+                                     encoding="utf-8") as f:
+        json.dump(config, f)
+        cfg_path = f.name
+    try:
+        sh(["docker", "cp", cfg_path, f"{CLIENT_NAME}:/tmp/client.json"], check_rc=True)
+        xbin = xray_binary(CLIENT_NAME)
+        sh(["docker", "exec", "-d", CLIENT_NAME, xbin, "run", "-c", "/tmp/client.json"])
+    finally:
+        if os.path.exists(cfg_path):
+            os.unlink(cfg_path)
+    time.sleep(5)

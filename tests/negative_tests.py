@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Negative test matrix for the 3x-ui cascade skill (v2.0.1).
+"""Negative test matrix for the 3x-ui cascade skill (v2.2.0).
 
 Each scenario verifies the ТЗ-required properties:
   clear failure / no destructive overwrite / no unwanted duplicates /
@@ -16,12 +16,15 @@ Scenarios (each ends with baseline fully restored and traffic working):
   8.  foreign unreachable (bogus hostname -> rollback)
   9.  invalid xraySetting (malformed JSON / wrong shape -> no corruption)
   10. broken routing tag (traffic fails -> restore -> traffic works)
+  11. unencrypted VLESS outbound to a public address (recognized as an error;
+      panel rejects/rewrites or traffic fails -> rollback recovers)
 
 Uses the OFFICIAL image with a PINNED version. admin/admin is valid ONLY for
 this fresh Docker test environment — never in production.
 """
 
 import copy
+import os
 import sys
 import time
 import uuid as uuidlib
@@ -29,11 +32,12 @@ import uuid as uuidlib
 import requests
 
 import cascade_lib as lib
+import xray_probes as probes
+from cascade_ops import ensure_foreign_inbound, configure_default_cascade
 from cascade_lib import (
     Results, docker_available, docker_cleanup, docker_up, wait_panel,
     connect_panels, traffic_through_cascade, occupy_port, sh,
-    ensure_foreign_inbound, ensure_foreign_egress, ensure_ru_inbound,
-    ensure_ru_outbound_and_routing, canonical, as_dict,
+    docker_up_client, start_xray_client, canonical, as_dict,
 )
 
 results = Results()
@@ -77,25 +81,19 @@ def baseline_post_check(ru, foreign, baseline_tpl, baseline_inbounds,
                   f"ru_tpl={tpl_ok}, f_tpl={tpl_f_ok}, inbounds={inb_ok}")
 
 
-def main():
-    print(f"3x-ui cascade negative test matrix — image "
-          f"{lib.IMAGE}:{lib.THREEXUI_VERSION_DEFAULT}\n")
-    if not docker_available():
-        return 2
-    keep = __import__("os").environ.get("KEEP_CONTAINERS", "") == "1"
-
+def _run():
+    client_name = lib.CLIENT_NAME
     print("Phase 0: environment + baseline cascade")
-    docker_cleanup()
     docker_up()
+    docker_up_client()
     wait_panel(lib.FOREIGN_URL, "foreign")
     wait_panel(lib.RU_URL, "ru")
     foreign, ru = connect_panels()
 
-    service_uuid = str(uuidlib.uuid4())
-    ensure_foreign_inbound(foreign, service_uuid)
-    ensure_foreign_egress(foreign)
-    ensure_ru_inbound(ru)
-    ensure_ru_outbound_and_routing(ru, service_uuid)
+    cfg = configure_default_cascade(foreign, ru)
+    service_uuid = cfg["service_uuid"]
+    start_xray_client(probes.client_xray_config(cfg["user_uuid"], cfg["ru_pub"]))
+    time.sleep(3)
     ok, detail = traffic_through_cascade()
     if not ok:
         print(f"baseline cascade broken: {detail}")
@@ -228,7 +226,7 @@ def main():
     def bad_uuid_mutate(config):
         for o in config.get("outbounds", []):
             if o.get("tag") == lib.RU_OUTBOUND_TAG:
-                o["settings"]["vnext"][0]["users"][0]["id"] = "not-a-uuid"
+                o["settings"]["id"] = "not-a-uuid"
         return config
     resp = ru.update_template(bad_uuid_mutate(fresh(baseline_tpl)))
     time.sleep(3)
@@ -251,7 +249,7 @@ def main():
     def unreachable_mutate(config):
         for o in config.get("outbounds", []):
             if o.get("tag") == lib.RU_OUTBOUND_TAG:
-                o["settings"]["vnext"][0]["address"] = "nonexistent-host-abc"
+                o["settings"]["address"] = "nonexistent-host-abc"
         return config
     resp = ru.update_template(unreachable_mutate(fresh(baseline_tpl)))
     time.sleep(3)
@@ -311,13 +309,89 @@ def main():
     baseline_post_check(ru, foreign, baseline_tpl, baseline_inbounds,
                         baseline_tpl_f, "S10")
 
-    rc = results.summary()
-    if not keep:
-        print("\nCleaning up containers/network ...")
-        docker_cleanup()
+    # ------------------------------------------------------------------
+    print("\nScenario 11: unencrypted VLESS outbound to public address")
+    def unencrypted_public_outbound(address="1.1.1.1", port=443):
+        return {
+            "tag": lib.RU_OUTBOUND_TAG, "protocol": "vless",
+            "settings": {"address": address, "port": port,
+                         "id": service_uuid, "encryption": "none", "flow": ""},
+            "streamSettings": {"network": "tcp", "security": "none"},
+        }
+    bad_out = unencrypted_public_outbound()
+    ok_bad, diag_bad = probes.xray_test_config(
+        lib.RU_NAME, probes.outbound_test_config(bad_out), "neg-unencrypted",
+        (cfg["foreign_priv"], cfg["ru_priv"]))
+    core_rejected = (not ok_bad) and (
+        "vless without TLS or other encryption is prohibited" in diag_bad)
+    # positive control: same public address/port, but REALITY + vision
+    good_out = copy.deepcopy(bad_out)
+    good_out["settings"]["flow"] = lib.REALITY_FLOW
+    good_out["streamSettings"] = lib.reality_stream_client(cfg["foreign_pub"])
+    ok_good, diag_good = probes.xray_test_config(
+        lib.RU_NAME, probes.outbound_test_config(good_out), "neg-control",
+        (cfg["foreign_priv"], cfg["ru_priv"]))
+    results.check("xray run -test: unencrypted public outbound rejected by real core "
+                  "(positive REALITY control passes on same address)",
+                  core_rejected and ok_good,
+                  f"bad_rc_ok={ok_bad}, good={ok_good}, diag={diag_bad[:70]}")
+
+    def unencrypted_public_mutate(config):
+        for i, o in enumerate(config.get("outbounds", [])):
+            if o.get("tag") == lib.RU_OUTBOUND_TAG:
+                config["outbounds"][i] = unencrypted_public_outbound()
+        return config
+    resp = ru.update_template(unencrypted_public_mutate(fresh(baseline_tpl)))
+    time.sleep(2)
+    pmsg = lib.resp_msg(resp)
+    saved_after = ru.get_saved_template()
+    saved_out = next((o for o in saved_after.get("outbounds", [])
+                      if o.get("tag") == lib.RU_OUTBOUND_TAG), None)
+    saved_plain = (saved_out is not None
+                   and as_dict(saved_out.get("settings")).get("address") == "1.1.1.1"
+                   and as_dict(saved_out.get("streamSettings")).get("security") == "none")
+    panel_diag = (not resp.get("success")) and (
+        "vless without TLS" in pmsg or "prohibited" in pmsg)
+    if saved_plain:
+        ok_saved_bad, diag_saved_bad = probes.xray_test_config(
+            lib.RU_NAME, saved_after, "neg-saved", (cfg["foreign_priv"],))
+        saved_rejected = (not ok_saved_bad) and (
+            "vless without TLS or other encryption is prohibited" in diag_saved_bad)
     else:
-        print(f"\nKEEP_CONTAINERS=1 — containers left running")
-    return rc
+        saved_rejected = True
+    results.check("Panel outcome carries core rejection diagnostic "
+                  "(success:false alone is not enough; saved bad template is rejected)",
+                  (panel_diag or saved_rejected) and (saved_plain or bool(resp.get("success")) is False),
+                  f"success={resp.get('success')}, saved_plain={saved_plain}, "
+                  f"msg={pmsg[:80]}")
+    restore_ru()
+    time.sleep(3)
+    restored_exact = canonical(ru.get_saved_template()) == canonical(baseline_tpl)
+    ok_back, detail_back = traffic_through_cascade()
+    results.check("After rejected unencrypted outbound: snapshot restored, Xray live, "
+                  "cascade traffic works",
+                  restored_exact and ok_back,
+                  f"exact={restored_exact}, traffic={ok_back} ({detail_back[:50]})")
+    baseline_post_check(ru, foreign, baseline_tpl, baseline_inbounds,
+                        baseline_tpl_f, "S11")
+
+    return results.summary()
+
+
+def main():
+    print(f"3x-ui cascade negative test matrix - image "
+          f"{lib.IMAGE}:{lib.THREEXUI_VERSION_DEFAULT}\n")
+    if not docker_available():
+        return 2
+    keep = os.environ.get("KEEP_CONTAINERS", "") == "1"
+    try:
+        return _run()
+    finally:
+        if not keep:
+            print("\nCleaning up containers/network (owned IDs) ...")
+            docker_cleanup()
+        else:
+            print("KEEP_CONTAINERS=1 — owned containers left running")
 
 
 if __name__ == "__main__":

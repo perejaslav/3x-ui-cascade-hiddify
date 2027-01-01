@@ -25,9 +25,9 @@ Windows 11 + Hiddify → российский сервер → зарубежн�
 - резервное копирование перед изменениями (WAL-безопасная копия SQLite);
 - построение плана изменений (create / reuse / update для каждого объекта) — **идемпотентно**, с поиском существующих объектов и проверкой коллизий портов;
 - проверка или установка 3X-UI на обоих серверах (только официальный источник, без переустановки работающего);
-- настройка inbound/outbound/routing;
+- настройка inbound/outbound/routing (по умолчанию **VLESS + REALITY + `xtls-rprx-vision`** на обеих ногах; альтернатива для RU → foreign — VLESS Encryption; без шифрования — только приватные адреса); плоский формат VLESS outbound (`address`, `port`, `id`, `encryption`, `flow`, без `vnext`);
 - **live apply** вместо перезапуска там, где это возможно;
-- создание отдельного служебного клиента на зарубежном сервере;
+- создание отдельного служебного клиента на зарубежном сервере (API v3.13.5: `/panel/api/clients/*`, с probe capability detection);
 - создание пользовательского профиля для Hiddify на российском сервере + валидация полей профиля;
 - end-to-end проверки: TCP-путь, внешний IP, **DNS**, **IPv6**, **UDP**;
 - при провале критических проверок — **откат** к исходному состоянию с верификацией;
@@ -58,11 +58,14 @@ references/
 ├── acceptance-tests.md                    — таблица тестов, critical tests, DNS/IPv6/UDP, negative tests
 └── security-and-rollback.md               — секреты, WAL-safe backup, drift-защита, алгоритм отката
 tests/
-├── cascade_lib.py                         — общая библиотека: semantic diff, planned updates, restore
+├── cascade_lib.py                         — общая библиотека: API-клиент, semantic diff, planned updates, restore, Docker ownership
+├── cascade_ops.py                         — идемпотентная настройка каскада (inbound/outbound/routing) для Docker-тестов
+├── xray_probes.py                         — проверки реальным `xray run -test`/`xray version` и клиентский конфиг из share URI
 ├── cascade_docker_test.py                 — интеграционный тест + drift + backup/rollback exact-restore
 ├── rollback_rehearsal.py                  — полный rollback rehearsal (Snapshot A → damage → rollback)
-├── negative_tests.py                      — матрица из 10 негативных сценариев
-└── reality_test.py                        — Reality compatibility (обе ноги VLESS+Reality, vision)
+├── negative_tests.py                      — матрица из 11 негативных сценариев (10 live + сценарий 11: реальный `xray run -test` для unencrypted public outbound и REALITY-контроль)
+├── reality_test.py                        — Reality compatibility (обе ноги VLESS+Reality, vision)
+└── test_hardening.py                      — offline-регрессия: semantic diff, rollback при success:false, ownership cleanup по ID
 .github/workflows/ci.yml                   — CI: metadata/markdown + integration + negative (blocking);
                                              Reality + latest probe (еженедельно, отдельно)
 ```
@@ -79,9 +82,28 @@ tests/
 
 ## Версия
 
-Текущая версия: `2.0.1`
+Текущая версия: `2.2.0`
 
 ## Changelog
+
+### 2.2.0 (2027-01-01)
+
+- **RU → foreign по умолчанию зашифрован:** VLESS + REALITY + `xtls-rprx-vision` (альтернатива — VLESS Encryption: `xray vlessenc` даёт пару разных строк — server inbound `decryption`, outbound `encryption`); нешифрованный VLESS/Trojan допустим только к приватным адресам. Запрет для публичных адресов уже в Xray-core v26.10.21 (3x-ui v3.11.0), строгий `IsPrivate` (CGNAT `100.64.0.0/10` и `198.18.0.0/15` не исключение) — с v26.10.29+/v26.10.31/v26.12.22 (release notes 3x-ui v3.12.0). Основной Docker-тест, rollback rehearsal, negative matrix и Reality test используют Reality+vision по умолчанию.
+- **Плоский формат VLESS outbound:** `settings` = `address`, `port`, `id`, `encryption`, `flow`; `vnext` ядро v26.12.22 отклоняет, а панель 3x-ui v3.13.5 сама переписывает вставленный `vnext` в плоский вид при сохранении. Тесты и документация обновлены; самодельная офлайн-имитация политики Xray удалена — негативная проверка использует `xray run -test` из закреплённого контейнера (сценарий 11 negative_tests).
+- **API под 3x-ui v3.13.5:** матрица эндпоинтов исправлена; клиенты — `/panel/api/clients/*` (`add`, `update/:email`, `del/:email`, `:email/attach`), они есть как минимум с v3.11.0; маршрутов `/panel/api/inbounds/addClient|updateClient|delClient` нет. Capability detection `/panel/api/clients/list` сохранён. Учтены: поворот CSRF-токена после login, анонимные пробы дают 404 (сначала авторизация), полный base URL с `webBasePath`, `success:false` от update не значит «шаблон не сохранён» (сначала SaveXraySetting, потом RestartXray), `outboundTestUrl` сохраняется при update, вложенный `realitySettings.settings` для `pbk` в ссылке, удаление inbound не удаляет клиентов, backup по умолчанию `GET /panel/api/server/getDb`.
+- **Тесты:** rollback rehearsal подтверждает оба повреждения, работу Xray на обоих узлах и восстановленный путь; drift-тест проверяет автоматический откат `planned_update`; идемпотентность сравнивает сохранённые настройки inbound/outbound; client API проверяет UUID и привязку; Docker-очистка — по ID в `finally` с учётом `KEEP_CONTAINERS`; Reality test строит клиентскую пробу из разобранного URI и сверяет её с сохранённым RU inbound.
+- **Пин v3.13.5:** в тестах, CI и документации; CI сверяет закреплённую версию с SKILL.md и `cascade_lib.py`; блокирующий job проверяет фактическую версию Xray-core 26.12.22 в контейнерах, `latest` — только выводит.
+- **Совместимость:** 3x-ui v3.13.5 (Xray-core v26.12.22) — локальный Docker-прогон; Hiddify v6.4.0 (ядро на sing-box 1.15) **вручную не проверялся**; ранее проверенный Hiddify v4.1.1 остаётся в матрице как историческая проверка.
+- **Документация:** кратко добавлены опция XHTTP (не default, `xtls-rprx-vision` с ним не работает, поддержку в клиенте проверять), Vision отбрасывает UDP/443 (QUIC) — проверять UDP на другом порту, диагностика обрыва TCP ~16 КБ и мобильных белых списков — как наблюдения сообщества с ссылками, без обещаний устойчивости к блокировкам.
+
+### 2.1.0 (hardening)
+
+- Docker test resources are scoped to the current run; port publications bind only to localhost.
+- Version selection honors `THREEXUI_VERSION`; pinned CI target updated to 3x-ui v3.11.0 (bundling Xray-core v26.10.21). Compatibility must be confirmed by a successful CI run.
+- Planned template update now rejects incomplete application and verifies rollback outcome.
+- Reality test redacts sensitive X25519 command output on parse errors.
+- Separate deterministic regression tests for semantic diff, version selection and safe cleanup.
+- Hiddify Windows GUI, live VPS, DNS/IPv6/UDP leak tests remain manual acceptance gates.
 
 ### 2.0.1
 
@@ -123,9 +145,11 @@ Tested against конкретные версии (не «latest»):
 
 | Component | Tested | Notes |
 |---|---|---|
-| 3x-ui | v3.7.0 | modern API `/panel/api/*`; legacy fallback проверен по матрице |
-| Xray-core | v26.3.27 | идёт в комплекте 3x-ui v3.7.0 |
-| Hiddify Windows | v4.1.1 | VLESS+Reality, ручной профиль и share-link |
+| 3x-ui | v3.13.5 | pinned; Docker cascade (Reality+vision, `/panel/api/clients/*` CRUD), rollback, negative matrix, Reality test (2027-01-01) |
+| Xray-core | v26.12.22 | bundled in 3x-ui v3.13.5; фактическая версия проверяется в Docker-тесте (`xray version`); flat VLESS outbounds, unencrypted public outbound rejected |
+| Hiddify Windows | v4.1.1 | VLESS+Reality, ручной профиль и share-link (проверено ранее, 2026) |
+| Hiddify Windows | v6.4.0 | **НЕ проверено вручную**; ядро на базе sing-box 1.15, ожидает отдельной ручной проверки профиля/импорта |
+| 3x-ui | v3.11.0 | Xray-core v26.10.21; историческая проверка (проверено ранее, 2026), superseded v3.13.5 |
 | Ubuntu | 22.04, 24.04 | systemd install |
 | Debian | 11, 12 | systemd install |
 | Docker | 24+ / ghcr.io/mhsanaei/3x-ui | test environment |
@@ -135,11 +159,17 @@ Tested against конкретные версии (не «latest»):
 Быстрый прогон на одной машине (официальный образ, pinned версия):
 
 ```bash
-THREEXUI_VERSION=v3.7.0   # зафиксированная версия
-python tests/cascade_docker_test.py      # каскад + drift + backup/rollback
+THREEXUI_VERSION=v3.13.5   # текущая закреплённая версия (совпадает с SKILL.md и CI)
+python -m unittest discover -s tests -p "test_*.py" -v   # offline-регрессия
+python tests/cascade_docker_test.py      # каскад + drift + backup/rollback (Reality+vision по умолчанию)
 python tests/rollback_rehearsal.py       # полный rehearsal
-python tests/negative_tests.py           # негативная матрица
+python tests/negative_tests.py           # негативная матрица (11 сценариев)
 python tests/reality_test.py             # Reality compatibility (обе ноги)
 ```
 
 Подробности — `references/cascade-implementation-notes.md`. CI (GitHub Actions): на каждый push — metadata/markdown, интеграция, rehearsal и negative-матрица (blocking, pinned); еженедельно по понедельникам дополнительно Reality compatibility и `latest` probe.
+
+## Ограничения и наблюдения сообщества
+
+- Docker-тест не является production-валидацией: firewall провайдера, ISP, MTU, Reality в реальной сети, Hiddify и DNS-лики остаются ручными acceptance-гейтами.
+- Наблюдения сообщества (не официальные, не гарантия): обрыв TCP после ~16 КБ на части зарубежных хостингов и белые списки в мобильных сетях РФ, где VPN-сервер вне списка недоступен при любом протоколе. Источники: [tspu-docs 2026-12-11](https://github.com/DanielLavrushin/tspu-docs/blob/main/docs/updates/2026-12-11.md), [tspu-docs 2026-10-28](https://github.com/DanielLavrushin/tspu-docs/blob/main/docs/updates/2026-10-28.md); диагностика — в `references/troubleshooting.md`. Скилл ничего не обещает про устойчивость к блокировкам.

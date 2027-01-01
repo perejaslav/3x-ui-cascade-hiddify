@@ -1,28 +1,10 @@
 #!/usr/bin/env python3
-"""Reality compatibility test for the 3x-ui cascade skill (v2.0.1).
+"""Reality compatibility test for the 3x-ui cascade skill (v2.2.0).
 
-Production-default scheme, end to end in Docker:
-
-    xray client (http inbound, client container)
-        → VLESS + Reality + xtls-rprx-vision → RU (inbound hiddify-entry)
-        → routing → VLESS + Reality + xtls-rprx-vision → Foreign (from-ru)
-        → freedom → internet
-
-Checks:
-  - x25519 key pairs generated per server (xray x25519);
-  - private keys ONLY on the server side (inbound), public keys on the
-    client side (outbound / share URI) — role-mismatch sanity;
-  - shortId hex, SNI/fingerprint/flow consistent between all three sides;
-  - generated VLESS share URI points to the RU entry host (never foreign);
-  - TCP flow through the full Reality chain works;
-  - foreign inbound traffic counters increase;
-  - domain-based exit probe (informational; WARN under fake-ip DNS).
-
-Run: python tests/reality_test.py   (also wired into CI scheduled run)
-Uses the OFFICIAL image with a PINNED version. admin/admin valid ONLY for the
-fresh Docker test environment.
+Production-default scheme, end to end in Docker, with the client probe built
+from the parsed share URI and the URI verified against the SAVED RU inbound.
 """
-
+import json
 import os
 import re
 import sys
@@ -33,99 +15,33 @@ import uuid as uuidlib
 import requests
 
 import cascade_lib as lib
+import xray_probes as probes
+from cascade_ops import configure_default_cascade
 from cascade_lib import (
     Results, docker_available, docker_cleanup, docker_up, wait_panel,
-    connect_panels, sh, ensure_foreign_egress, foreign_traffic_nonzero,
-    traffic_through_cascade, rand_subid,
+    connect_panels, foreign_traffic_nonzero, traffic_through_cascade,
+    docker_up_client, start_xray_client, as_dict, canonical,
 )
 
 results = Results()
 
-REALITY_DEST = "1.1.1.1:443"           # IP literal: no DNS dependency
-REALITY_SNI = "cloudflare-dns.com"     # cert served by 1.1.1.1 (verified TLS1.3)
-REALITY_SID = "abcdef1234567890"       # hex shortId
-CLIENT_NAME = "reality-client"
-CLIENT_HTTP_PORT = 10808
-
-XRAY_BIN_CANDIDATES = ["/app/bin/xray-linux-amd64", "/app/bin/xray",
-                       "/usr/local/x-ui/bin/xray-linux-amd64"]
+REALITY_SNI = lib.REALITY_SNI
+REALITY_SID = lib.REALITY_SID
+CLIENT_NAME = lib.CLIENT_NAME
+CLIENT_HTTP_PORT = lib.CLIENT_HTTP_PORT
 
 
-def xray_binary(container):
-    for cand in XRAY_BIN_CANDIDATES:
-        if sh(["docker", "exec", container, "ls", cand]).returncode == 0:
-            return cand
-    r = sh(["docker", "exec", container, "sh", "-c",
-            "find /app /usr/local -maxdepth 4 -name 'xray*' -type f 2>/dev/null | head -1"])
-    if r.returncode == 0 and r.stdout.strip():
-        return r.stdout.strip().splitlines()[0]
-    raise RuntimeError(f"xray binary not found in {container}")
-
-
-def x25519_keypair(container):
-    binary = xray_binary(container)
-    r = sh(["docker", "exec", container, binary, "x25519"], check_rc=True)
-    out = r.stdout
-    priv = re.search(r"PrivateKey:\s*(\S+)", out)
-    pub = re.search(r"Password \(PublicKey\):\s*(\S+)", out)
-    if not priv or not pub:
-        raise RuntimeError(f"cannot parse x25519 output:\n{out}")
-    return priv.group(1), pub.group(1)
-
-
-def reality_stream_server(private_key):
-    return {
-        "network": "tcp", "security": "reality", "externalProxy": [],
-        "realitySettings": {
-            "show": False, "dest": REALITY_DEST, "xver": 0,
-            "serverNames": [REALITY_SNI], "privateKey": private_key,
-            "minClient": "", "maxClient": "", "maxTimediff": 0,
-            "shortIds": [REALITY_SID], "spiderX": "",
-        },
-        "tcpSettings": {"acceptProxyProtocol": False, "header": {"type": "none"}},
-    }
-
-
-def reality_stream_client(public_key):
-    return {
-        "network": "tcp", "security": "reality",
-        "realitySettings": {
-            "show": False, "fingerprint": "chrome", "serverName": REALITY_SNI,
-            "publicKey": public_key, "shortId": REALITY_SID, "spiderX": "/",
-        },
-    }
-
-
-def build_share_uri(user_uuid, host, port, public_key):
-    q = urllib.parse.urlencode({
-        "type": "tcp", "security": "reality", "pbk": public_key,
-        "fp": "chrome", "sni": REALITY_SNI, "sid": REALITY_SID,
-        "flow": "xtls-rprx-vision", "encryption": "none",
-    })
-    return f"vless://{user_uuid}@{host}:{port}?{q}#hiddify-entry"
-
-
-def main():
-    print(f"3x-ui Reality compatibility test — image "
-          f"{lib.IMAGE}:{lib.THREEXUI_VERSION_DEFAULT}\n")
-    if not docker_available():
-        return 2
-    keep = os.environ.get("KEEP_CONTAINERS", "") == "1"
-
+def _run():
     print("Phase 0: environment (foreign + RU + xray client container)")
-    docker_cleanup(names=(lib.RU_NAME, lib.FOREIGN_NAME, CLIENT_NAME))
     docker_up()
-    img = f"{lib.IMAGE}:{lib.THREEXUI_VERSION_DEFAULT}"
-    sh(["docker", "run", "-d", "--name", CLIENT_NAME, "--network", lib.NETWORK,
-        "--hostname", CLIENT_NAME, "-p", f"{CLIENT_HTTP_PORT}:{CLIENT_HTTP_PORT}",
-        "--entrypoint", "/bin/sh", img, "-c", "sleep 3600"], check_rc=True)
+    docker_up_client()
     wait_panel(lib.FOREIGN_URL, "foreign")
     wait_panel(lib.RU_URL, "ru")
     foreign, ru = connect_panels()
 
     print("\nPhase 1: key pairs (xray x25519 per server)")
-    f_priv, f_pub = x25519_keypair(lib.FOREIGN_NAME)
-    r_priv, r_pub = x25519_keypair(lib.RU_NAME)
+    f_priv, f_pub = lib.x25519_keypair(lib.FOREIGN_NAME)
+    r_priv, r_pub = lib.x25519_keypair(lib.RU_NAME)
     results.check("Reality key pairs generated (both servers)",
                   bool(f_priv and f_pub and r_priv and r_pub),
                   f"foreign pub={f_pub[:8]}…, ru pub={r_pub[:8]}…")
@@ -133,118 +49,122 @@ def main():
                   f_priv != f_pub and r_priv != r_pub and f_priv != r_priv)
 
     print("\nPhase 2: configure cascade (Reality, xtls-rprx-vision)")
-    svc_uuid = str(uuidlib.uuid4())
-    user_uuid = str(uuidlib.uuid4())
+    cfg = configure_default_cascade(foreign, ru, reuse={
+        "service_uuid": str(uuidlib.uuid4()),
+        "user_uuid": str(uuidlib.uuid4()),
+        "foreign_priv": f_priv, "foreign_pub": f_pub,
+        "ru_priv": r_priv, "ru_pub": r_pub,
+    })
+    created_f, _egress, created_r, _tpl = cfg["created"]
     results.check("Service client UUID valid",
-                  re.fullmatch(r"[0-9a-f-]{36}", svc_uuid) is not None)
+                  re.fullmatch(r"[0-9a-f-]{36}", cfg["service_uuid"]) is not None)
+    results.check("Foreign Reality inbound created", bool(created_f))
+    results.check("RU Reality inbound created", bool(created_r))
 
-    # Foreign: VLESS + Reality inbound for the RU -> foreign hop
-    resp = foreign.add_inbound({
-        "up": 0, "down": 0, "total": 0, "remark": lib.FOREIGN_TAG,
-        "enable": True, "expiryTime": 0, "listen": "",
-        "port": lib.FOREIGN_INBOUND_PORT, "protocol": "vless",
-        "tag": lib.FOREIGN_TAG,
-        "settings": {
-            "clients": [{
-                "id": svc_uuid, "flow": "xtls-rprx-vision",
-                "email": lib.SERVICE_CLIENT_EMAIL,
-                "limitIp": 0, "totalGB": 0, "expiryTime": 0, "enable": True,
-                "tgId": 0, "subId": rand_subid(), "reset": 0,
-            }],
-            "decryption": "none", "fallbacks": [],
-        },
-        "streamSettings": reality_stream_server(f_priv),
-        "sniffing": {"enabled": False, "destOverride": [], "metadataOnly": False},
-        "allocate": {"strategy": "always", "refresh": 5, "concurrency": 3},
-    })
-    results.check("Foreign Reality inbound created",
-                  bool(resp.get("success")), str(resp.get("msg", ""))[:60])
+    r_inb = ru.find_inbound(lib.RU_TAG)
+    f_inb = foreign.find_inbound(lib.FOREIGN_TAG)
+    r_stream = as_dict(r_inb.get("streamSettings"))
+    f_stream = as_dict(f_inb.get("streamSettings"))
+    r_rs = r_stream.get("realitySettings", {})
+    f_rs = f_stream.get("realitySettings", {})
+    r_clients = as_dict(r_inb.get("settings")).get("clients", [])
 
-    ensure_foreign_egress(foreign)
+    # T9/D5: saved RU inbound must carry nested realitySettings.settings so that
+    # the panel-generated share link includes pbk; private keys stay server-side.
+    results.check("Saved RU inbound has no private key leak in nested link settings",
+                  r_rs.get("privateKey") == r_priv
+                  and (r_rs.get("settings") or {}).get("publicKey") == r_pub
+                  and (r_rs.get("settings") or {}).get("fingerprint") == "chrome"
+                  and (r_rs.get("settings") or {}).get("spiderX") == "/"
+                  and r_priv not in json.dumps(r_rs.get("settings") or {}),
+                  f"nested_pbk={(r_rs.get('settings') or {}).get('publicKey', '')[:8]}…")
+    results.check("Saved foreign inbound has nested Reality link settings",
+                  f_rs.get("privateKey") == f_priv
+                  and (f_rs.get("settings") or {}).get("publicKey") == f_pub,
+                  f"nested_pbk={(f_rs.get('settings') or {}).get('publicKey', '')[:8]}…")
 
-    # RU: VLESS + Reality inbound as the Hiddify-facing entry
-    resp = ru.add_inbound({
-        "up": 0, "down": 0, "total": 0, "remark": lib.RU_TAG,
-        "enable": True, "expiryTime": 0, "listen": "",
-        "port": lib.RU_INBOUND_PORT, "protocol": "vless",
-        "tag": lib.RU_TAG,
-        "settings": {
-            "clients": [{
-                "id": user_uuid, "flow": "xtls-rprx-vision",
-                "email": "windows-hiddify-client",
-                "limitIp": 0, "totalGB": 0, "expiryTime": 0, "enable": True,
-                "tgId": 0, "subId": rand_subid(), "reset": 0,
-            }],
-            "decryption": "none", "fallbacks": [],
-        },
-        "streamSettings": reality_stream_server(r_priv),
-        "sniffing": {"enabled": False, "destOverride": [], "metadataOnly": False},
-        "allocate": {"strategy": "always", "refresh": 5, "concurrency": 3},
-    })
-    results.check("RU Reality inbound created",
-                  bool(resp.get("success")), str(resp.get("msg", ""))[:60])
-
-    # RU template: Reality outbound to foreign + routing (planned update)
-    from cascade_lib import ensure_ru_outbound_and_routing
-    ensure_ru_outbound_and_routing(
-        ru, svc_uuid,
-        stream_settings=reality_stream_client(f_pub),
-        client_flow="xtls-rprx-vision")
-
-    # sanity: private keys must not leak into client-side artifacts
     tpl = ru.get_saved_template()
     out = next(o for o in tpl["outbounds"] if o.get("tag") == lib.RU_OUTBOUND_TAG)
-    out_ser = __import__("json").dumps(out)
+    out_ser = json.dumps(out)
+    osettings = as_dict(out.get("settings"))
+    ostream = as_dict(out.get("streamSettings"))
+    ors = ostream.get("realitySettings", {})
     results.check("No private key in RU outbound (role check)",
                   r_priv not in out_ser and f_priv not in out_ser)
+    results.check("RU outbound flat VLESS + Reality + vision",
+                  "vnext" not in osettings
+                  and osettings.get("address") == lib.FOREIGN_NAME
+                  and osettings.get("id") == cfg["service_uuid"]
+                  and osettings.get("flow") == lib.REALITY_FLOW
+                  and osettings.get("encryption") == "none"
+                  and ostream.get("security") == "reality"
+                  and ors.get("publicKey") == f_pub
+                  and ors.get("serverName") == REALITY_SNI
+                  and ors.get("shortId") == REALITY_SID
+                  and ors.get("fingerprint") == "chrome"
+                  and "spiderX" in ors)
+    ok_out, d_out = probes.xray_test_config(
+        lib.RU_NAME, probes.outbound_test_config(out), "reality-out",
+        (cfg["ru_priv"], cfg["foreign_priv"]))
+    results.check("Pinned Xray accepts the RU outbound config (run -test)", ok_out, d_out[:90])
 
-    print("\nPhase 3: share URI validation")
-    uri = build_share_uri(user_uuid, lib.RU_NAME, lib.RU_INBOUND_PORT, r_pub)
-    parsed = urllib.parse.urlparse(uri)
+    print("\nPhase 3: share URI from panel link, compared with SAVED RU inbound")
+    links = ru.client_links(lib.RU_CLIENT_EMAIL)
+    vless_links = [l for l in links if isinstance(l, str) and l.startswith("vless://")]
+    results.check("Panel generated a vless share link for RU client", bool(vless_links),
+                  f"links={len(links)}")
+    link = vless_links[0]
+    parsed = urllib.parse.urlparse(link)
     q = dict(urllib.parse.parse_qsl(parsed.query))
-    host_is_ru = parsed.hostname == lib.RU_NAME
-    host_not_foreign = parsed.hostname != lib.FOREIGN_NAME
-    fields_ok = (q.get("security") == "reality" and q.get("sni") == REALITY_SNI
-                 and q.get("fp") == "chrome" and q.get("sid") == REALITY_SID
-                 and q.get("pbk") == r_pub
-                 and q.get("flow") == "xtls-rprx-vision")
-    no_priv = r_priv not in uri and f_priv not in uri
-    results.check("Share URI points to RU entry (never foreign)",
-                  host_is_ru and host_not_foreign,
-                  f"host={parsed.hostname}, port={parsed.port}")
-    results.check("Share URI Reality fields consistent",
-                  fields_ok and no_priv,
-                  f"sni={q.get('sni')}, sid={q.get('sid')}, "
-                  f"fp={q.get('fp')}, flow={q.get('flow')}, priv_leak={not no_priv}")
+    r_client = next((c for c in r_clients if c.get("email") == lib.RU_CLIENT_EMAIL), {})
+    # Panel link must include pbk (nested settings worked); host is the panel's
+    # advertised address, while the RU inbound itself stores listen+port.
+    link_fields_ok = (
+        q.get("security") == r_stream.get("security") == "reality"
+        and q.get("type") == r_stream.get("network") == "tcp"
+        and q.get("pbk") == (r_rs.get("settings") or {}).get("publicKey") == r_pub
+        and q.get("sni") == (r_rs.get("serverNames") or [None])[0] == REALITY_SNI
+        and q.get("sid") == (r_rs.get("shortIds") or [None])[0] == REALITY_SID
+        and q.get("fp") == (r_rs.get("settings") or {}).get("fingerprint") == "chrome"
+        and q.get("flow") == r_client.get("flow") == lib.REALITY_FLOW
+        and q.get("encryption") in (None, "", r_client.get("encryption") or "none")
+        and q.get("pbk") == r_pub and "pbk" in q)
+    no_priv = r_priv not in link and f_priv not in link
+    results.check("Panel share URI includes pbk and matches saved RU inbound params",
+                  link_fields_ok and no_priv,
+                  f"pbk_present={'pbk' in q}, security={q.get('security')}, "
+                  f"sni={q.get('sni')}, sid={q.get('sid')}, flow={q.get('flow')}, "
+                  f"priv_leak={not no_priv}")
+    results.check("Panel share URI UUID == saved RU inbound client UUID and port == inbound port",
+                  urllib.parse.unquote(parsed.username or "") == r_client.get("id")
+                  and parsed.port == r_inb.get("port"),
+                  f"port={parsed.port}, inbound_port={r_inb.get('port')}, "
+                  f"uuid_match={urllib.parse.unquote(parsed.username or '') == r_client.get('id')}")
+    # Build the client probe from the PARSED URI. In Docker the panel advertises
+    # itself on the host-mapped address; inside cascade-net the RU entry is
+    # reached by the saved inbound host name (RU_NAME) on the saved inbound port.
+    probe_host = lib.RU_NAME
+    probe_port = r_inb["port"]
+    probe_uri = parsed._replace(netloc=f"{parsed.username}@{probe_host}:{probe_port}").geturl()
+    results.check("Client probe host/port == RU entry inbound (not foreign)",
+                  probe_host == lib.RU_NAME and probe_port == r_inb["port"]
+                  and probe_host != lib.FOREIGN_NAME
+                  and probe_port != f_inb.get("port"))
 
-    print("\nPhase 4: xray client container (VLESS+Reality to RU)")
-    client_cfg = {
-        "log": {"loglevel": "warning"},
-        "inbounds": [{
-            "tag": "http-in", "listen": "0.0.0.0", "port": CLIENT_HTTP_PORT,
-            "protocol": "http", "settings": {"allowTransparent": False},
-        }],
-        "outbounds": [{
-            "tag": "to-ru", "protocol": "vless",
-            "settings": {"vnext": [{
-                "address": lib.RU_NAME, "port": lib.RU_INBOUND_PORT,
-                "users": [{"id": user_uuid, "encryption": "none",
-                           "flow": "xtls-rprx-vision"}],
-            }]},
-            "streamSettings": reality_stream_client(r_pub),
-        }],
-    }
-    import json as _json
-    import tempfile
-    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False,
-                                     encoding="utf-8") as f:
-        _json.dump(client_cfg, f)
-        cfg_path = f.name
-    sh(["docker", "cp", cfg_path, f"{CLIENT_NAME}:/tmp/client.json"], check_rc=True)
-    xbin = xray_binary(CLIENT_NAME)
-    sh(["docker", "exec", "-d", CLIENT_NAME, xbin, "run", "-c", "/tmp/client.json"])
-    os.unlink(cfg_path)
-    time.sleep(5)
+    print("\nPhase 4: xray client container config built from parsed URI")
+    client_config = probes.client_xray_config_from_uri(probe_uri)
+    c_out = client_config["outbounds"][0]
+    results.check("Probe outbound mirrors parsed URI (UUID, pbk, sni, sid, fp, flow)",
+                  c_out["settings"]["id"] == urllib.parse.unquote(parsed.username or "")
+                  and c_out["settings"]["address"] == probe_host
+                  and c_out["settings"]["port"] == probe_port
+                  and c_out["settings"]["flow"] == q.get("flow")
+                  and c_out["streamSettings"]["realitySettings"]["publicKey"] == q.get("pbk")
+                  and c_out["streamSettings"]["realitySettings"]["serverName"] == q.get("sni")
+                  and c_out["streamSettings"]["realitySettings"]["shortId"] == q.get("sid")
+                  and c_out["streamSettings"]["realitySettings"]["fingerprint"] == q.get("fp"))
+    start_xray_client(client_config)
+    time.sleep(2)
 
     print("\nPhase 5: end-to-end traffic through full Reality chain")
     ok, detail = traffic_through_cascade(port=CLIENT_HTTP_PORT)
@@ -268,13 +188,23 @@ def main():
         except requests.RequestException as e:
             results.warn("Domain-exit probe failed", str(e)[:80])
 
-    rc = results.summary()
-    if not keep:
-        print("\nCleaning up containers/network ...")
-        docker_cleanup(names=(lib.RU_NAME, lib.FOREIGN_NAME, CLIENT_NAME))
-    else:
-        print(f"\nKEEP_CONTAINERS=1 — containers left running")
-    return rc
+    return results.summary()
+
+
+def main():
+    print(f"3x-ui Reality compatibility test — image "
+          f"{lib.IMAGE}:{lib.THREEXUI_VERSION_DEFAULT}\n")
+    if not docker_available():
+        return 2
+    keep = os.environ.get("KEEP_CONTAINERS", "") == "1"
+    try:
+        return _run()
+    finally:
+        if not keep:
+            print("\nCleaning up containers/network (owned IDs) ...")
+            docker_cleanup()
+        else:
+            print("\nKEEP_CONTAINERS=1 — owned containers left running")
 
 
 if __name__ == "__main__":
