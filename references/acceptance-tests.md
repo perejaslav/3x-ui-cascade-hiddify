@@ -16,6 +16,9 @@ API FOREIGN                                  PASS/FAIL
 Foreign inbound                              PASS/FAIL
 Foreign service client                       PASS/FAIL
 RU outbound → foreign                        PASS/FAIL
+RU → foreign transport encrypted             PASS/FAIL
+  (VLESS+REALITY+vision / VLESS Encryption / TLS;
+   unencrypted only to a private address — never production)
 RU routing                                   PASS/FAIL
 Hiddify profile target == RU                 PASS/FAIL
 TCP end-to-end                               PASS/FAIL
@@ -37,6 +40,7 @@ RU routing sends Hiddify traffic to foreign
 Hiddify primary target == RU
 External IPv4 == expected foreign server/network
 Xray healthy on both servers
+RU → foreign outbound encrypted (no plain VLESS/Trojan to a public address)
 ```
 
 If any critical test fails: diagnose → fix, or roll back. Never finish with FAILED critical tests and a success status.
@@ -64,6 +68,19 @@ nc -vz <FOREIGN_HOST> <FOREIGN_PORT>
 ### RU outbound reaches foreign
 
 After a test request through the cascade: Xray log on RU shows an established connection to `<FOREIGN_HOST>:<FOREIGN_PORT>`, or the foreign server shows non-zero traffic counters on the `from-ru` inbound, or `ss -tnp | grep <FOREIGN_PORT>` on foreign shows connections from the RU server IP.
+
+### RU → foreign transport encrypted
+
+Read the saved Xray template on RU (`POST /panel/api/xray/`) and inspect outbound `to-foreign`:
+
+```text
+settings is FLAT: address, port, id, encryption, flow (no settings.vnext)
+address is a public host → streamSettings.security is reality/tls, or settings.encryption is a VLESS Encryption value (not "none")
+if security == reality: publicKey belongs to the foreign inbound's privateKey; serverName/shortId/flow consistent; flow xtls-rprx-vision (empty if XHTTP)
+if flow == xtls-rprx-vision: Hiddify-facing inbound also uses Reality with the same flow expectations
+```
+
+An unencrypted outbound to a public address is a FAIL even if the panel still runs — Xray-core v26.10.29+/v26.12.22 refuses it at config load (`validateOutboundTransportSecurity`).
 
 ### RU routing
 
@@ -95,7 +112,7 @@ nslookup whoami.akamai.net 1.1.1.1
 **Step 2 — is the resolved egress foreign?** Use an IP-geolocation echo domain (returns the location of the querying resolver):
 
 ```bash
-dig +short o-o.myaddr.l.google.com @ns1.google.com   # TXT answer: resolver IP seen by Google
+dig +short TXT o-o.myaddr.l.google.com @ns1.google.com   # TXT answer: resolver IP seen by Google
 nslookup -type=TXT o-o.myaddr.l.google.com ns1.google.com
 ```
 
@@ -148,7 +165,7 @@ IPv4 foreign / IPv6 RU/local                   → FAIL or WARNING (per user req
 
 ### UDP test
 
-Run only if the chosen protocol or user traffic implies UDP (QUIC/H3, Hysteria2, gaming, VoIP). Do not open UDP firewall ports just to test.
+Run only if the chosen protocol or user traffic implies UDP (QUIC/H3, Hysteria2, gaming, VoIP). Do not open UDP firewall ports just to test. `xtls-rprx-vision` drops UDP/443 (QUIC): test UDP on another port; if QUIC must pass, use `xtls-rprx-vision-udp443` on both sides and re-validate.
 
 ```text
 UDP: PASS  — UDP datagrams traverse the cascade
@@ -162,7 +179,7 @@ PASS requires: backup exists on both servers, rollback commands were derived fro
 
 ## Negative tests (Docker/CI)
 
-The following failure modes are **automated** in `tests/negative_tests.py` (runs in CI, blocking, against the pinned official image). Each scenario asserts: clear failure, no destructive overwrite, no unwanted duplicates, no unrelated config changes, and rollback/recovery where applicable:
+The following failure modes are **automated** in `tests/negative_tests.py` (runs in CI, blocking, against the pinned official image v3.13.5). The offline part of the unencrypted-public-outbound check lives in `tests/test_hardening.py` (`OutboundSecurityTests`). Each scenario asserts: clear failure, no destructive overwrite, no unwanted duplicates, no unrelated config changes, and rollback/recovery where applicable:
 
 ```text
 occupied foreign port          — pre-check detects listener; stray inbound cleaned up; Xray healthy
@@ -175,6 +192,7 @@ wrong credentials              — login rejected; no state change
 conflicting existing inbound   — conflict STOP (unit) + live duplicate-port rejection; cleanup works
 invalid xraySetting            — malformed JSON / wrong shape; config not corrupted; recovery works
 broken routing tag             — traffic fails; rollback restores; traffic works
+unencrypted public outbound    — pinned container `xray run -test` rejects unencrypted VLESS outbound to public address with the transport-security diagnostic; REALITY positive control on the same address passes; live panel outcome checked, saved template restored exactly, Xray alive and traffic works
 ```
 
 Docker-scope limits still apply (see below): provider firewall, Reality in a real network, Hiddify on Windows, real DNS leaks and UDP over the production path are NOT covered by these automated tests and must be verified manually on real VPS during acceptance.
@@ -210,7 +228,9 @@ Scenario:
 → skill rerun
 ```
 
-Expected: skill re-runs discovery, detects new capabilities (e.g. modern `/panel/api/xray/*`), switches endpoints without touching the working cascade objects, ends with `NO CHANGES REQUIRED`.
+Expected: skill re-runs discovery, detects new capabilities (e.g. modern `/panel/api/xray/*`, `/panel/api/clients/*`), switches endpoints without touching the working cascade objects, ends with `NO CHANGES REQUIRED`.
+
+`/panel/api/clients/*` exists since at least v3.11.0 (verified v3.13.5); the old `/panel/api/inbounds/addClient|updateClient|delClient` routes are absent in both. The obsolete "addClient" procedure in historical v2.0/v2.1 notes must not be used — always probe `/panel/api/clients/list`. After update errors re-read the template: v3.13.5 saves before restarting Xray.
 
 ## Docker test matrix
 
@@ -219,7 +239,7 @@ Two modes:
 ### Pinned stable (default, reproducible)
 
 ```bash
-THREEXUI_VERSION=v3.7.0
+THREEXUI_VERSION=v3.13.5
 docker pull ghcr.io/mhsanaei/3x-ui:$THREEXUI_VERSION
 ```
 
@@ -237,11 +257,14 @@ The CI harness (`tests/cascade_docker_test.py`) automatically:
 
 ```text
 create Docker network
-start foreign 3x-ui (pinned official image)
-start RU 3x-ui (pinned official image)
-configure foreign inbound (from-ru) + service client
-configure RU outbound (to-foreign) + routing rule
-send test traffic through the RU proxy
+start foreign 3x-ui (pinned official image v3.13.5)
+start RU 3x-ui (pinned official image v3.13.5)
+start an xray client container exposing a local HTTP proxy
+generate x25519 key pairs; configure foreign inbound (from-ru) VLESS+Reality+xtls-rprx-vision + service client
+configure RU inbound (hiddify-entry) VLESS+Reality+xtls-rprx-vision + windows-hiddify-client
+configure RU outbound (to-foreign, FLAT settings, VLESS+Reality+xtls-rprx-vision) + routing rule
+probe /panel/api/clients/list; add/update/delete a probe client through /panel/api/clients/*
+send test traffic through the xray client → RU → foreign
 verify exit path (foreign inbound traffic counters > 0)
 re-run the configuration phase
 verify no duplicates are created
@@ -263,9 +286,9 @@ Docker does NOT prove:
 - ISP routing;
 - MTU;
 - public IPv4 / IPv6;
-- Reality behavior in a real network;
+- Reality behavior in a real network (Docker only proves Reality works between containers on a private network; it does not prove SNI/dest is acceptable to a real ISP/DPI);
 - SNI/CDN behavior;
-- Hiddify on Windows;
+- Hiddify on Windows (neither v4.1.1 nor v6.4.0 — v6.4.0 is NOT manually verified);
 - real DNS leaks;
 - UDP through the production path.
 
@@ -286,3 +309,5 @@ When the agent cannot control the client machine, give the user this minimum:
 7. (опционально) Проверить IPv6: https://test-ipv6.com
 8. (опционально) Сообщить, нужен ли UDP (игры, звонки) — проверить отдельно.
 ```
+
+Note: Hiddify v6.4.0 (sing-box 1.15 core) has not been manually verified; if import/scheme looks different, report it rather than assuming v4.1.1 behavior.

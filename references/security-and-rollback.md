@@ -66,13 +66,16 @@ nft list ruleset > "$BACKUP_DIR/nft.txt" 2>/dev/null || true
 find /etc /usr/local /opt -maxdepth 4 \( -iname '*x-ui*' -o -iname '*xray*' \) 2>/dev/null | head -n 50
 ```
 
-### 3x-ui database backup (SQLite WAL-safe)
+### 3x-ui database backup (SQLite WAL-safe; PostgreSQL note)
 
-The database (typically `/etc/x-ui/x-ui.db`) runs in WAL mode. A plain `cp` of a live WAL database can produce an inconsistent snapshot. Use one of, in order of preference:
+**1. Default: authenticated `GET /panel/api/server/getDb`** — downloads the database through the panel API:
 
-**1. 3x-ui built-in backup** (panel: Панель настроек → Резервное копирование, or CLI `x-ui` menu → backup) when available.
+```bash
+curl -s $AUTH -o "$BACKUP_DIR/x-ui.db.bak" "$PANEL/panel/api/server/getDb"
+file "$BACKUP_DIR/x-ui.db.bak"   # must be an SQLite database, not HTML/JSON error
+```
 
-**2. sqlite3 backup/checkpoint inside the host or container:**
+**2. Fallback: sqlite3 backup/checkpoint inside the host or container** (SQLite only):
 
 ```bash
 # inside the container (Alpine: apk add --no-cache sqlite) or on the host
@@ -83,6 +86,8 @@ docker cp <container>:/etc/x-ui/x-ui.db "$BACKUP_DIR/x-ui.db"   # Docker install
 ```
 
 **3. Stop-then-copy** (only if the panel can be briefly stopped and the user approved): stop 3x-ui, copy `x-ui.db` (+ `-wal`, `-shm` if present), start 3x-ui.
+
+There is no "backup" item in the x-ui CLI menu or a dedicated backup menu in the panel — do not rely on one. **PostgreSQL:** when 3x-ui uses PostgreSQL, `getDb` is not a PostgreSQL dump; take `pg_dump` of the 3x-ui database as the DB backup and always keep the logical API export (Xray template + inbounds) below as the rollback artifact.
 
 Also export the logical state via API when possible (read-only):
 
@@ -141,6 +146,8 @@ UNPLANNED CONFIG DRIFT
 
 → immediately restore the pre-update snapshot (rollback) and re-verify, then report the drifted paths.
 
+**`success:false` from `/panel/api/xray/update` is not proof the template is unchanged.** 3x-ui v3.13.5 `updateSetting` calls `SaveXraySetting` before `RestartXray`; a failed reconcile returns an error after the template is already saved. On any error or ambiguity: re-read the saved template, restore the pre-update snapshot, verify by re-reading, and check Xray health. Preserve `outboundTestUrl` on update.
+
 Reference implementation: `tests/cascade_lib.py` — `semantic_template_diff`, `assert_changes_planned`, `Panel.planned_update` (detects drift, restores the pre-update snapshot automatically), `Panel.restore_template` (requires byte-exact canonical re-read). Exercised by `tests/cascade_docker_test.py` (planned + drift probe) and `tests/rollback_rehearsal.py` (full rehearsal).
 
 Note: the panel may reorder `routing.rules` on save (e.g. it keeps the `api` rule first) — compare rule lists as multisets, but positionally everywhere else.
@@ -157,13 +164,14 @@ Snapshot A (templates + inbound lists, pre-change)
 → compare final state with Snapshot A
 ```
 
-PASS only if both templates are byte-exactly restored, created test objects are deleted, old objects are unchanged, and the baseline is healthy again. On real VPS servers run the same rehearsal during planning (before touching the working inbound) so the rollback path is proven, not assumed.
+PASS only if both templates are byte-exactly restored, created test inbounds AND client rows are deleted (inbound deletion alone leaves clients), old objects are unchanged, Xray is running on BOTH nodes with the restored config, and the path through both nodes works again (the rehearsal's PASS criterion no longer relies on a direct request from the host). On real VPS servers run the same rehearsal during planning (before touching the working inbound) so the rollback path is proven, not assumed.
 
 ### Preconditions (checked during planning, before any change)
 
 - Backup path known and verified readable.
 - A written list of objects the run creates (inbounds, clients, outbound, routing rule, firewall rules).
-- For every planned change, the inverse operation is known (delete created inbound; remove added outbound/routing rule from the template; close added firewall port; restore replaced template from backup).
+- For every planned change, the inverse operation is known (delete created inbound; remove added outbound/routing rule from the template; close added firewall port; restore replaced template from backup; for the RU → foreign encrypted hop, restore the pre-change template or remove the created `to-foreign` outbound and Reality inbound/client so the previous path is byte-exact).
+- Never restore an unencrypted VLESS/Trojan outbound to a public address as a "working" rollback: Xray-core v26.10.29+/v26.12.22 refuses it; the rollback target is the previous template or a working encrypted configuration.
 
 If the rollback path for a planned change is unknown, do not make that change.
 
@@ -177,7 +185,12 @@ If the rollback path for a planned change is unknown, do not make that change.
 # 2. Delete objects created by this run (only the ones this run created —
 #    never delete unknown pre-existing objects)
 curl -s $AUTH -X POST "$PANEL/panel/api/inbounds/del/<id>"   # created inbound
-# clients created via addClient: delClient with the recorded client id
+# Deleting an inbound does NOT delete its client rows. Delete every client
+# email created this run with:
+#   POST $PANEL/panel/api/clients/del/<url-encoded-email>
+# then verify GET /panel/api/clients/list no longer contains them.
+# Do NOT use /panel/api/clients/delOrphans (it removes unrelated orphans).
+# (no addClient/delClient routes under /panel/api/inbounds exist in v3.13.5 or v3.11.0)
 
 # 3. Close firewall ports opened by this run
 ufw delete allow <PORT>/tcp        # or the exact rule added
@@ -186,7 +199,7 @@ firewall-cmd --permanent --remove-port=<PORT>/tcp && firewall-cmd --reload
 # 4. Restore full DB from backup ONLY if template/inbound rollback is insufficient
 #    (stop 3x-ui → restore x-ui.db → start 3x-ui)
 
-# 5. Restart services as needed
+# 5. Restart services as needed (API alternative: POST $PANEL/panel/api/server/restartXrayService)
 systemctl restart x-ui || systemctl restart 3x-ui || docker restart <container>
 
 # 6. Clean up temporary files (keys, cookies, token files)

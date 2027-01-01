@@ -1,6 +1,6 @@
 # Cascade implementation notes
 
-This reference is a compact summary for agents applying the `3x-ui-cascade-hiddify` skill (v2.0.0). Detailed procedures live in the sibling references: `api-compatibility.md` (endpoints, discovery, auth), `acceptance-tests.md` (test table, DNS/IPv6/UDP), `security-and-rollback.md` (backup, rollback), `troubleshooting.md` (symptom tables).
+This reference is a compact summary for agents applying the `3x-ui-cascade-hiddify` skill (v2.2.0). Detailed procedures live in the sibling references: `api-compatibility.md` (endpoints, discovery, auth), `acceptance-tests.md` (test table, DNS/IPv6/UDP), `security-and-rollback.md` (backup, rollback), `troubleshooting.md` (symptom tables).
 
 ## Core topology
 
@@ -41,7 +41,11 @@ If existing configuration uses different names, adopt them; do not rename workin
 
 ## Protocol note
 
-- Hiddify-facing protocols are chosen by the user or proposed by default (VLESS+Reality for Hiddify → RU; VLESS for RU → foreign), then validated against the installed Xray, Hiddify, firewall, and domain/TLS situation.
+- Default scheme: **VLESS + REALITY + `xtls-rprx-vision` on both legs** (Hiddify → RU and RU → foreign). Both legs use the same family; server privateKey, client publicKey, SNI, shortId, fingerprint and flow must match per leg.
+- RU → foreign must be encrypted: Xray-core already in v26.10.21 (3x-ui v3.11.0) refuses an unencrypted VLESS/Trojan outbound when the server address is public (`validateOutboundTransportSecurity`, `infra/conf/xray.go`). Since v26.10.29 (withdrawn; v26.10.31+ and v26.12.22 in 3x-ui v3.13.5) the exemption is Go `IsPrivate`/loopback/link-local only, so CGNAT `100.64.0.0/10` and `198.18.0.0/15` are also refused (3x-ui v3.12.0 release notes).
+- Alternative for RU → foreign: **VLESS Encryption** — `xray vlessenc` produces a PAIR of different strings: server inbound `settings.decryption` gets one, outbound `settings.encryption` gets the OTHER; inbound client entries have no `encryption` field. Supported only when both installed Xray and client support it. Use `flow: xtls-rprx-vision` with it only if both ends are verified to support that combination, otherwise empty flow.
+- Unencrypted VLESS is allowed **only to private addresses** (RFC1918/loopback/link-local IP or private domain) — that is why the old Docker test with plain VLESS to the Docker hostname passed; it is not a production scheme.
+- XHTTP is optional, not default: VLESS+XHTTP can be chosen as a transport when TCP is unusable; `xtls-rprx-vision` does not work with XHTTP (flow empty) and client support in Hiddify must be verified.
 - Reality must be treated as a VLESS-family option, not a generic transport for every protocol.
 - For UDP-based transports, open UDP only when the selected protocol requires it.
 
@@ -51,8 +55,9 @@ If existing configuration uses different names, adopt them; do not rename workin
 
 ## Rollback intent
 
-- Restore the previous config from backup if needed.
-- Remove only objects created by this run; never delete unknown pre-existing objects.
+- Restore the previous config from backup if needed. On 3x-ui v3.13.5 `updateSetting` saves FIRST and restarts Xray afterwards; `success:false` does not prove the template was not saved — re-read, restore the snapshot, verify, and check Xray. There is no automatic "restore previous config" in `updateSetting`.
+- Remove only objects created by this run; never delete unknown pre-existing objects. Deleting an inbound does NOT delete client rows: delete recorded emails via `POST /panel/api/clients/del/:email` and verify; never use `delOrphans`.
+- Backup DB via `GET /panel/api/server/getDb` (SQLite); fallback `sqlite3 .backup`; PostgreSQL — `pg_dump`. There is no x-ui CLI/panel "backup" menu item to assume.
 - Close newly opened ports.
 - Restart services and verify the old state is healthy.
 - Output `ROLLBACK STATUS: SUCCESS` or `ROLLBACK STATUS: PARTIAL FAILURE` (with the list of what remains changed).
@@ -70,8 +75,9 @@ If existing configuration uses different names, adopt them; do not rename workin
 
 The API has CSRF protection. Correct flow:
 ```bash
+# Full base URL includes scheme, port and webBasePath (ask user or `x-ui settings`).
 # 1. Get CSRF token (no auth needed)
-CSRF=$(curl -s -c cookies.txt http://HOST:PORT/csrf-token | jq -r '.obj')
+CSRF=$(curl -s -c cookies.txt "$PANEL/csrf-token" | jq -r '.obj')
 
 # 2. Login with CSRF header (field names are "username" and "password", NOT "user"/"passwd")
 curl -s -b cookies.txt -c cookies.txt \
@@ -84,7 +90,7 @@ curl -s -b cookies.txt -c cookies.txt \
 curl -s -b cookies.txt http://HOST:PORT/panel/api/inbounds/list
 ```
 
-Bearer token auth (Settings → Security → API Token) bypasses CSRF entirely — use it when available and prefer it.
+After a successful login, re-fetch `GET /csrf-token` and use the new token: v3.13.5 rotates it on login (old token gives 403 empty body). Bearer token auth (Settings → Security → API Token) bypasses CSRF entirely — use it when available and prefer it.
 
 ### Probe endpoints before use (modern vs legacy)
 
@@ -125,6 +131,22 @@ requests.post(f'{BASE}/panel/api/xray/update',
               headers=auth)
 ```
 
+**Flat VLESS outbound (Xray-core v26.12.22):** append the outbound with flat settings, no `vnext`:
+
+```json
+{
+  "tag": "to-foreign", "protocol": "vless",
+  "settings": {
+    "address": "foreign-cascade", "port": 22220,
+    "id": "<service client UUID>", "encryption": "none",
+    "flow": "xtls-rprx-vision"
+  },
+  "streamSettings": { "network": "tcp", "security": "reality", "realitySettings": { "...": "..." } }
+}
+```
+
+`settings.vnext` is rejected by Xray-core v26.12.22 (`VLESS outbound "settings.vnext"` removed-feature error); the 3x-ui v3.13.5 panel rewrites a pasted nested outbound into flat form on save, so the rejection is the core's. The stream settings must be REALITY/TLS (full client `realitySettings`: `serverName`, `publicKey`, `shortId`, `fingerprint`, `spiderX`) or `encryption` must be a VLESS Encryption value whenever `address` is not private. Server inbound `realitySettings` also carries nested `settings: {publicKey, fingerprint, spiderX}` so generated share links include `pbk`. Flow rule: the RU → foreign outbound `flow` follows the foreign inbound client entry; do not derive it from the RU inbound's REALITY settings. `xtls-rprx-vision` drops UDP/443 (QUIC) unless `xtls-rprx-vision-udp443` is selected.
+
 **Pitfalls:** Sending as JSON body (`json=...`) or wrong field name returns `"unexpected end of JSON input"`. Must use `data=` (form-encoded) with exact field name `xraySetting`. Reading via `GET getDefaultJsonConfig` gives the DEFAULT template — using it in a read-modify-write cycle wipes existing outbounds/routing.
 
 Prefer typed nested JSON where the API accepts it (v3.x does for both inbounds and the template); fall back to string serialization only on a type/encoding error (probe once, record the mode). Client field `tgId` must be an int (0), not a string.
@@ -133,14 +155,18 @@ After changes: live apply if supported; otherwise restart the container/service 
 
 ### Inbound settings fields: typed on v3.x, strings on legacy
 
-v3.7.0 accepts **typed nested JSON** in add/update inbound payloads and returns typed dicts in list/get responses. Legacy versions use JSON-encoded strings and may return strings. Normalize both on read (`as_dict` helper in `tests/cascade_docker_test.py`); prefer typed on write. The `tgId` client field must be an **int** (`0`) — a string fails with `cannot unmarshal string into Go struct field .0.tgId of type int64`.
+v3.x (v3.7.0 through v3.13.5 sources) accepts **typed nested JSON** in add/update inbound payloads and returns typed dicts in list/get responses. Legacy versions use JSON-encoded strings and may return strings. Normalize both on read (`as_dict` helper in `tests/cascade_lib.py`); prefer typed on write. The `tgId` client field must be an **int** (`0`) — a string fails with `cannot unmarshal string into Go struct field .0.tgId of type int64`.
+
+### Clients API changed (v3.13.5)
+
+Client CRUD is under `/panel/api/clients/*` (`add`, `update/:email`, `del/:email`, `:email/attach`), present since at least v3.11.0; `/panel/api/inbounds/addClient|updateClient/:clientId|delClient/:clientId` are absent in v3.13.5 and v3.11.0. Capability detection still probes `/panel/api/clients/list`. See `api-compatibility.md`.
 
 ## Docker testing approach
 
 When no real servers are available, simulate the cascade with two Docker containers. Use the **official image with a pinned version** — never `bigbugcc/3x-ui` (removed) and never `latest` for acceptance tests:
 
 ```bash
-THREEXUI_VERSION=v3.7.0
+THREEXUI_VERSION=v3.13.5   # pinned; CI checks it matches SKILL.md and cascade_lib.py
 docker pull ghcr.io/mhsanaei/3x-ui:$THREEXUI_VERSION
 
 docker network create cascade-net
@@ -149,14 +175,14 @@ docker network create cascade-net
 docker run -d --name foreign-cascade --network cascade-net --hostname foreign-cascade \
   -p 22210:2053 -p 22220:22220 ghcr.io/mhsanaei/3x-ui:$THREEXUI_VERSION
 
-# RU entry (panel 11110, inbound 11111)
+# RU entry (panel 11110, inbound 11112 — NOT 11111, common metrics port)
 docker run -d --name ru-cascade --network cascade-net --hostname ru-cascade \
-  -p 11110:2053 -p 11111:11111 ghcr.io/mhsanaei/3x-ui:$THREEXUI_VERSION
+  -p 11110:2053 -p 11112:11112 ghcr.io/mhsanaei/3x-ui:$THREEXUI_VERSION
 ```
 
 Containers resolve each other by hostname within the Docker network. Outbound address on RU = `foreign-cascade`.
 
-Automated harness: `tests/cascade_docker_test.py` (network + containers + API configuration + traffic test + idempotency re-run).
+Automated harness (local Docker run): `tests/cascade_lib.py` + `tests/cascade_docker_test.py` (network + two panels + xray client container; VLESS+Reality+xtls-rprx-vision on both legs, flat outbound, `/panel/api/clients/*` add/update/del checks, actual Xray version check, drift auto-rollback, backup/restore, traffic, idempotency snapshot compare). The same default scheme is used by `rollback_rehearsal.py`, `negative_tests.py` and `reality_test.py`. Real `xray run -test` from the pinned container replaces the old offline policy imitation; `tests/test_hardening.py` covers template guards, failed-update rollback and Docker ownership by ID.
 
 **Validates:** config correctness, Xray startup, protocol handshake, traffic flow, idempotency of a re-run.
 **Does NOT validate:** real IPs, firewalls/provider ACLs, Reality/TLS with domains, Hiddify from Windows, DNS leaks, UDP over the production path.
@@ -167,4 +193,4 @@ Docker is an integration test, not production validation. See `acceptance-tests.
 
 - Record the 3x-ui and Xray versions in the discovery summary of every run.
 - The capability decision table (SKILL.md) is driven by probes; the version is a hint only.
-- Tested baselines are listed in `api-compatibility.md` (3x-ui v3.7.0, Xray v26.3.27, Hiddify v4.1.1).
+- Tested/pinned baselines are listed in `api-compatibility.md` (3x-ui v3.13.5, Xray-core v26.12.22; Hiddify v4.1.1 manually checked earlier, Hiddify v6.4.0 NOT manually verified).

@@ -1,54 +1,56 @@
 #!/usr/bin/env python3
-"""Full rollback rehearsal for the 3x-ui cascade skill (v2.0.1).
+"""Full rollback rehearsal for the 3x-ui cascade skill (v2.2.0).
 
-Scenario (ТЗ §3):
-    Snapshot A            (both templates + inbound lists, BEFORE the cascade)
-    → configure cascade   (foreign inbound, egress, RU inbound, outbound+routing)
-    → damage critical config (unplanned: extra outbound, broken rule,
-      damaged DNS section)
-    → trigger rollback    (restore snapshots, remove created inbounds)
-    → compare final state with Snapshot A
-
-PASS only if:
-  - both Xray templates byte-exactly restored (canonical JSON);
-  - created test inbounds removed (inbound lists equal Snapshot A);
-  - no other objects changed;
-  - traffic works again after rollback (baseline Xray healthy).
-
-Uses the OFFICIAL image with a PINNED version. admin/admin is valid ONLY for
-this fresh Docker test environment — never in production.
+Snapshot A (pre-cascade, both nodes) -> configure default Reality+vision
+cascade -> damage critical config on BOTH nodes (verified persisted in saved
+templates) -> restore snapshots + delete created clients/inbounds -> compare
+with Snapshot A -> prove both Xray cores are alive and the full cascade path
+works again with a fresh probe -> leave the nodes in Snapshot A state.
 """
 
+import copy
+import os
 import sys
 import time
-import uuid as uuidlib
 
 import cascade_lib as lib
+import xray_probes as probes
+from cascade_ops import configure_default_cascade
 from cascade_lib import (
     Results, docker_available, docker_cleanup, docker_up, wait_panel,
-    connect_panels, traffic_through_cascade, ensure_foreign_inbound,
-    ensure_foreign_egress, ensure_ru_inbound, ensure_ru_outbound_and_routing,
-    canonical,
+    connect_panels, traffic_through_cascade,
+    docker_up_client, start_xray_client, canonical, as_dict,
 )
 
 results = Results()
 
 
-def main():
-    print(f"3x-ui cascade rollback rehearsal — image "
-          f"{lib.IMAGE}:{lib.THREEXUI_VERSION_DEFAULT}\n")
-    if not docker_available():
-        return 2
-    keep = __import__("os").environ.get("KEEP_CONTAINERS", "") == "1"
+def _delete_created_clients(foreign, ru):
+    for panel, email in ((ru, lib.RU_CLIENT_EMAIL),
+                         (foreign, lib.SERVICE_CLIENT_EMAIL)):
+        if panel.find_client(email):
+            panel.delete_client(email)
+    return [c.get("email") for c in ru.list_clients()] + \
+        [c.get("email") for c in foreign.list_clients()]
 
+
+def _delete_created_inbounds(foreign, ru):
+    out = []
+    for panel, tag in ((ru, lib.RU_TAG), (foreign, lib.FOREIGN_TAG)):
+        for inb in list(panel.list_inbounds()):
+            if inb.get("tag") == tag:
+                out.append(panel.del_inbound(inb["id"]).get("success", False))
+    return out
+
+
+def _run():
     print("Phase 0: environment")
-    docker_cleanup()
     docker_up()
+    docker_up_client()
     wait_panel(lib.FOREIGN_URL, "foreign")
     wait_panel(lib.RU_URL, "ru")
     foreign, ru = connect_panels()
 
-    # ---------------------------------------------------------------
     print("\nSnapshot A (pre-cascade, pristine)")
     snapA = {
         "ru_tpl": ru.backup_template(),
@@ -59,87 +61,136 @@ def main():
     results.check("Snapshot A captured",
                   bool(snapA["ru_tpl"]) and bool(snapA["foreign_tpl"]))
 
-    # ---------------------------------------------------------------
     print("\nConfigure cascade")
-    service_uuid = str(uuidlib.uuid4())
-    ensure_foreign_inbound(foreign, service_uuid)
-    ensure_foreign_egress(foreign)
-    ensure_ru_inbound(ru)
-    ensure_ru_outbound_and_routing(ru, service_uuid)
+    cfg = configure_default_cascade(foreign, ru)
+    start_xray_client(probes.client_xray_config(cfg["user_uuid"], cfg["ru_pub"]))
+    time.sleep(3)
     ok, detail = traffic_through_cascade()
-    results.check("Cascade configured and working", ok, detail)
+    results.check("Cascade configured (VLESS+Reality+vision) and working", ok, detail)
 
-    # ---------------------------------------------------------------
-    print("\nDamage critical config (simulated bad apply)")
+    print("\nDamage critical config on BOTH nodes (verified persisted)")
     tpl = ru.get_saved_template()
-    # 1) extra unplanned outbound
     tpl["outbounds"].append({"tag": "evil-out", "protocol": "freedom",
                              "settings": {"domainStrategy": "AsIs"}})
-    # 2) broken routing rule
     for r in tpl.get("routing", {}).get("rules", []):
         if lib.RU_TAG in (r.get("inboundTag") or []):
             r["outboundTag"] = "nonexistent-outbound"
-    # 3) damaged DNS section
     tpl["dns"] = {"servers": ["198.18.0.1"], "queryStrategy": "UseIPv4"}
-    resp = ru.update_template(tpl)
-    results.check("Damage applied (broken update accepted)",
-                  bool(resp.get("success")),
-                  str(resp.get("msg", ""))[:60])
-
-    # also damage foreign: replace egress DNS with fake-ip server
-    ftpl = foreign.get_saved_template()
-    ftpl["dns"] = {"servers": ["198.18.0.1"], "queryStrategy": "UseIPv4"}
-    foreign.update_template(ftpl)
-
+    ru_resp = ru.update_template(tpl)
     time.sleep(2)
-    ok_damaged, detail_damaged = traffic_through_cascade()
-    print(f"  damaged cascade traffic: {ok_damaged} ({detail_damaged[:60]})")
+    ru_saved = ru.get_saved_template()
+    ru_bad_rule = any(
+        r.get("outboundTag") == "nonexistent-outbound"
+        for r in ru_saved.get("routing", {}).get("rules", []))
+    ru_damaged = (
+        any(o.get("tag") == "evil-out" for o in ru_saved.get("outbounds", []))
+        and ru_bad_rule
+        and (ru_saved.get("dns") or {}).get("servers") == ["198.18.0.1"])
+    results.check("RU damage persisted in saved template "
+                  "(evil-out + broken rule + fake-ip DNS)",
+                  ru_damaged,
+                  f"update={bool(ru_resp.get('success'))}, msg={lib.resp_msg(ru_resp)[:60]}")
 
-    # ---------------------------------------------------------------
-    print("\nTrigger rollback (restore Snapshot A)")
+    ftpl = copy.deepcopy(foreign.get_saved_template())
+    ftpl["dns"] = {"servers": ["198.18.0.1"], "queryStrategy": "UseIPv4"}
+    f_resp = foreign.update_template(ftpl)
+    time.sleep(2)
+    f_saved = foreign.get_saved_template()
+    f_damaged = (f_saved.get("dns") or {}).get("servers") == ["198.18.0.1"]
+    results.check("Foreign damage persisted in saved template (fake-ip DNS)",
+                  f_damaged,
+                  f"update={bool(f_resp.get('success'))}, msg={lib.resp_msg(f_resp)[:60]}")
+    ok_damaged, detail_damaged = traffic_through_cascade()
+    print(f"  damaged cascade traffic: {ok_damaged} ({detail_damaged[:70]})")
+
+    print("\nTrigger rollback (restore Snapshot A + remove created clients/inbounds)")
     ru_restored = ru.restore_template(snapA["ru_tpl"])
     f_restored = foreign.restore_template(snapA["foreign_tpl"])
-    # remove created inbounds (only objects this run created)
-    ru_del = ru.del_inbound_by_tag(lib.RU_TAG)
-    f_del = foreign.del_inbound_by_tag(lib.FOREIGN_TAG)
+    clients_left = _delete_created_clients(foreign, ru)
+    inb_deleted = _delete_created_inbounds(foreign, ru)
     time.sleep(3)
 
-    # ---------------------------------------------------------------
-    print("\nCompare final state with Snapshot A")
+    print("\nCompare final state with Snapshot A + verify both Xray cores")
     ru_tpl_ok = canonical(ru.get_saved_template()) == canonical(snapA["ru_tpl"])
     f_tpl_ok = canonical(foreign.get_saved_template()) == canonical(snapA["foreign_tpl"])
     ru_inb_ok = ru.inbound_state() == snapA["ru_inbounds"]
     f_inb_ok = foreign.inbound_state() == snapA["foreign_inbounds"]
-    results.check("RU Xray template restored exactly", ru_tpl_ok)
-    results.check("Foreign Xray template restored exactly", f_tpl_ok)
+    clients_ok = not clients_left
+    results.check("RU Xray template restored exactly", ru_tpl_ok,
+                  f"restore_success={ru_restored}")
+    results.check("Foreign Xray template restored exactly", f_tpl_ok,
+                  f"restore_success={f_restored}")
     results.check("RU inbound list == Snapshot A", ru_inb_ok,
-                  f"deleted={ru_del[0]}, equal={ru_inb_ok}")
+                  f"deleted={inb_deleted}, equal={ru_inb_ok}")
     results.check("Foreign inbound list == Snapshot A", f_inb_ok,
-                  f"deleted={f_del[0]}, equal={f_inb_ok}")
-    # direct exit check: baseline Xray is healthy again (cascade removed)
-    import requests as _rq
+                  f"equal={f_inb_ok}")
+    results.check("Created clients removed (list empty)", clients_ok,
+                  f"left={clients_left}")
     try:
-        r = _rq.get("http://1.1.1.1/", timeout=15)
-        base_ok = r.status_code < 500
-    except _rq.RequestException:
-        base_ok = False
-    results.check("Host internet reachable after rollback (not Xray health)", base_ok,
-                  "direct host connection; Xray baseline needs separate verification")
+        ru_proc = lib.xray_process_running(lib.RU_NAME)
+        f_proc = lib.xray_process_running(lib.FOREIGN_NAME)
+    except Exception as e:
+        ru_proc = f_proc = False
+        print(f"  process check error: {type(e).__name__}")
+    ok_ru_test, d_ru = probes.xray_test_config(
+        lib.RU_NAME, snapA["ru_tpl"], "rollback-ru", (cfg["ru_priv"], cfg["foreign_priv"]))
+    ok_f_test, d_f = probes.xray_test_config(
+        lib.FOREIGN_NAME, snapA["foreign_tpl"], "rollback-f", (cfg["foreign_priv"],))
+    xray_alive = ru_proc and f_proc and ok_ru_test and ok_f_test
+    results.check("Xray core is running on BOTH nodes with restored Snapshot A config",
+                  xray_alive,
+                  f"ru_proc={ru_proc}, foreign_proc={f_proc}, "
+                  f"ru_cfg_test={ok_ru_test}, foreign_cfg_test={ok_f_test}")
+
+    # Prove the path through both restored Xray nodes works again: configure a
+    # fresh probe cascade, run traffic, then roll it back to Snapshot A again.
+    print("\nPost-rollback path probe (fresh cascade -> traffic -> roll back again)")
+    cfg2 = configure_default_cascade(foreign, ru)
+    lib.restart_xray_client(probes.client_xray_config(cfg2["user_uuid"], cfg2["ru_pub"]))
+    time.sleep(3)
+    path_ok, path_detail = traffic_through_cascade()
+    results.check("Full path through both Xray nodes restored (traffic works)",
+                  path_ok, path_detail[:80])
+    # Cleanup of the probe and final verification of Snapshot A.
+    probe_clients_left = _delete_created_clients(foreign, ru)
+    _delete_created_inbounds(foreign, ru)
+    final_ru = ru.restore_template(snapA["ru_tpl"])
+    final_f = foreign.restore_template(snapA["foreign_tpl"])
+    time.sleep(3)
+    final_ok = (
+        final_ru and final_f and not probe_clients_left
+        and ru.inbound_state() == snapA["ru_inbounds"]
+        and foreign.inbound_state() == snapA["foreign_inbounds"]
+        and canonical(ru.get_saved_template()) == canonical(snapA["ru_tpl"])
+        and canonical(foreign.get_saved_template()) == canonical(snapA["foreign_tpl"]))
+    results.check("Final state == Snapshot A after probe cleanup", final_ok)
 
     print("\nRollback verdict:")
-    all_ok = ru_tpl_ok and f_tpl_ok and ru_inb_ok and f_inb_ok and base_ok
+    all_ok = (ru_tpl_ok and f_tpl_ok and ru_inb_ok and f_inb_ok and clients_ok
+              and xray_alive and path_ok and final_ok)
     print(f"  ROLLBACK STATUS: {'SUCCESS' if all_ok else 'PARTIAL FAILURE'}")
     if all_ok:
         results.check("ROLLBACK STATUS: SUCCESS", True)
     else:
         results.check("ROLLBACK STATUS: PARTIAL FAILURE", False,
                       "see failed items above")
+    return results.summary()
 
-    rc = results.summary()
-    if not keep:
-        print("\nCleaning up containers/network ...")
-        docker_cleanup()
-    return rc
+
+def main():
+    print(f"3x-ui cascade rollback rehearsal — image "
+          f"{lib.IMAGE}:{lib.THREEXUI_VERSION_DEFAULT}\n")
+    if not docker_available():
+        return 2
+    keep = os.environ.get("KEEP_CONTAINERS", "") == "1"
+    try:
+        return _run()
+    finally:
+        if not keep:
+            print("\nCleaning up containers/network (owned IDs) ...")
+            docker_cleanup()
+        else:
+            print("\nKEEP_CONTAINERS=1 — owned containers left running")
 
 
 if __name__ == "__main__":
